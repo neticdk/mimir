@@ -5,18 +5,31 @@ import (
 	"crypto/tls"
 	"errors"
 	"fmt"
+	"iter"
 	"math"
 	"math/rand"
 	"net"
 	"regexp"
 	"runtime/debug"
-	"sync"
 	"time"
 
+	"github.com/twmb/franz-go/pkg/kgo/internal/xsync"
 	"github.com/twmb/franz-go/pkg/kmsg"
 	"github.com/twmb/franz-go/pkg/kversion"
 	"github.com/twmb/franz-go/pkg/sasl"
 )
+
+// Kafka refuses a topic name longer than 249 bytes.
+const maxTopicLen = 249
+
+//////////////////////////////////////////////////////////////////////////
+// NOTE:                                                                //
+// NOTE: Make sure new configs are added to OptValues.                  //
+// NOTE:                                                                //
+// NOTE: OptValues returns cfg fields as stored, so changing a field's  //
+// NOTE: type changes what OptValue returns: that is a breaking change. //
+// NOTE:                                                                //
+//////////////////////////////////////////////////////////////////////////
 
 // Opt is an option to configure a client.
 type Opt interface {
@@ -69,6 +82,7 @@ type cfg struct {
 	/////////////////////
 
 	id                     *string // client ID
+	ctx                    context.Context
 	dialFn                 func(context.Context, string, string) (net.Conn, error)
 	dialTimeout            time.Duration
 	dialTLS                *tls.Config
@@ -84,6 +98,8 @@ type cfg struct {
 	maxVersions *kversion.Versions
 	minVersions *kversion.Versions
 
+	onRebootstrapRequired func() ([]string, error)
+
 	retryBackoff func(int) time.Duration
 	retries      int64
 	retryTimeout func(int16) time.Duration
@@ -91,40 +107,52 @@ type cfg struct {
 	maxBrokerWriteBytes int32
 	maxBrokerReadBytes  int32
 
-	allowAutoTopicCreation bool
+	maxDecompressBatchBytes int
 
 	metadataMaxAge time.Duration
 	metadataMinAge time.Duration
 
 	sasls []sasl.Mechanism
 
+	alwaysRetryEOF         bool
+	allowAutoTopicCreation bool
+	disableClientMetrics   bool
+	userMetrics            func() iter.Seq[Metric]
+
 	hooks hooks
+	pools pools
 
 	//////////////////////
 	// PRODUCER SECTION //
 	//////////////////////
 
-	txnID              *string
-	txnTimeout         time.Duration
-	acks               Acks
-	disableIdempotency bool
-	maxProduceInflight int                // if idempotency is disabled, we allow a configurable max inflight
-	compression        []CompressionCodec // order of preference
+	txnID                              *string
+	txnTimeout                         time.Duration
+	acks                               Acks
+	disableIdempotency                 bool
+	allowIdempotentProduceCancellation bool
+	maxProduceInflight                 int                // if idempotency is disabled, we allow a configurable max inflight
+	compression                        []CompressionCodec // order of preference
 
-	defaultProduceTopic string
-	maxRecordBatchBytes int32
-	maxBufferedRecords  int64
-	maxBufferedBytes    int64
-	produceTimeout      time.Duration
-	recordRetries       int64
-	maxUnknownFailures  int64
-	linger              time.Duration
-	recordTimeout       time.Duration
-	manualFlushing      bool
-	txnBackoff          time.Duration
-	missingTopicDelete  time.Duration
+	rackAwarePartitioning     bool
+	defaultProduceTopic       string
+	defaultProduceTopicAlways bool
+	maxRecordBatchBytes       func(string) int32
+	maxBufferedRecords        int64
+	maxBufferedBytes          int64
+	produceTimeout            time.Duration
+	recordRetries             int64
+	maxUnknownFailures        int64
+	linger                    time.Duration
+	recordTimeout             time.Duration
+	manualFlushing            bool
+	txnBackoff                time.Duration
+	missingTopicDelete        time.Duration
 
 	partitioner Partitioner
+	compressor  Compressor
+
+	streamCompression bool
 
 	stopOnDataLoss bool
 	onDataLoss     func(string, int32)
@@ -133,62 +161,85 @@ type cfg struct {
 	// CONSUMER SECTION //
 	//////////////////////
 
+	// maxWait holds the user-configured FetchMaxWait in milliseconds.
+	// math.MinInt32 is a sigil meaning "unset": validate replaces it with
+	// the default for the current mode (500ms for share groups, 5s
+	// otherwise).
 	maxWait        int32
 	minBytes       int32
 	maxBytes       lazyI32
 	maxPartBytes   lazyI32
+	startOffset    Offset
 	resetOffset    Offset
+	setStartOffset bool
+	setResetOffset bool
 	isolationLevel int8
 	keepControl    bool
 	rack           string
+	balanceRacks   bool
 	preferLagFn    PreferLagFn
+	decompressor   Decompressor
 
-	maxConcurrentFetches     int
-	disableFetchSessions     bool
-	keepRetryableFetchErrors bool
+	maxConcurrentFetches      int
+	disableFetchSessions      bool
+	keepRetryableFetchErrors  bool
+	disableFetchCRCValidation bool
 
-	topics     map[string]*regexp.Regexp   // topics to consume; if regex is true, values are compiled regular expressions
-	partitions map[string]map[int32]Offset // partitions to directly consume from
-	regex      bool
+	recheckPreferredReplicaInterval time.Duration
+
+	topics        map[string]*regexp.Regexp   // topics to consume; if regex is true, values are compiled regular expressions
+	excludeTopics map[string]*regexp.Regexp   // topics to exclude; only used if regex is true, values are compiled regular expressions
+	partitions    map[string]map[int32]Offset // partitions to directly consume from
+	regex         bool
 
 	////////////////////////////
 	// CONSUMER GROUP SECTION //
 	////////////////////////////
 
-	group      string          // group we are in
-	instanceID *string         // optional group instance ID
-	balancers  []GroupBalancer // balancers we can use
-	protocol   string          // "consumer" by default, expected to never be overridden
+	group                 string // group we are in
+	shareGroup            string // share group we are in
+	shareMaxRecords       int32  // MaxRecords and BatchSize for ShareFetch (KIP-1206)
+	shareMaxRecordsStrict bool   // if true, ShareAcquireMode=1 (record-limit) per KIP-1206
+	shareAckCallback      func(*Client, ShareAckResults)
+	instanceID            *string         // optional group instance ID
+	balancers             []GroupBalancer // balancers we can use
+	protocol              string          // "consumer" by default, expected to never be overridden
 
 	sessionTimeout    time.Duration
 	rebalanceTimeout  time.Duration
 	heartbeatInterval time.Duration
-	requireStable     bool
 
-	onAssigned func(context.Context, *Client, map[string][]int32)
-	onRevoked  func(context.Context, *Client, map[string][]int32)
-	onLost     func(context.Context, *Client, map[string][]int32)
-	onFetched  func(context.Context, *Client, *kmsg.OffsetFetchResponse) error
+	onAssigned      func(context.Context, *Client, map[string][]int32)
+	onRevoked       func(context.Context, *Client, map[string][]int32)
+	onLost          func(context.Context, *Client, map[string][]int32)
+	onBlocked       func(context.Context, *Client)
+	onFetched       func(context.Context, *Client, *kmsg.OffsetFetchResponse) error
+	userHasOnAssign bool // captured before initGroup wraps onAssigned non-nil
 
 	adjustOffsetsBeforeAssign func(ctx context.Context, offsets map[string]map[int32]Offset) (map[string]map[int32]Offset, error)
 
 	blockRebalanceOnPoll bool
-
-	setAssigned       bool
-	setRevoked        bool
-	setLost           bool
-	setCommitCallback bool
 
 	autocommitDisable  bool // true if autocommit was disabled or we are transactional
 	autocommitGreedy   bool
 	autocommitMarks    bool
 	autocommitInterval time.Duration
 	commitCallback     func(*Client, *kmsg.OffsetCommitRequest, *kmsg.OffsetCommitResponse, error)
+
+	serverSideBalancer bool
 }
 
 func (cfg *cfg) validate() error {
 	if len(cfg.seedBrokers) == 0 {
 		return errors.New("config erroneously has no seed brokers")
+	}
+
+	if cfg.maxWait == math.MinInt32 {
+		if cfg.shareGroup != "" {
+			cfg.maxWait = 500
+		} else {
+			cfg.maxWait = 5000
+		}
 	}
 
 	// We clamp maxPartBytes to maxBytes because some fake Kafka endpoints
@@ -197,6 +248,9 @@ func (cfg *cfg) validate() error {
 		cfg.maxPartBytes = cfg.maxBytes
 	}
 
+	if cfg.allowIdempotentProduceCancellation && cfg.txnID != nil {
+		return errors.New("cannot allow idempotent produce cancellation and use transactional IDs")
+	}
 	if cfg.disableIdempotency {
 		if cfg.txnID != nil {
 			return errors.New("cannot both disable idempotent writes and use transactional IDs")
@@ -231,6 +285,9 @@ func (cfg *cfg) validate() error {
 		{name: "transactional id", sp: &cfg.txnID, allowed: 16382},
 
 		{name: "rack", s: cfg.rack, allowed: 512},
+		{name: "share group", s: cfg.shareGroup, allowed: 16382},
+		{name: "group", s: cfg.group, allowed: 16382},
+		{name: "instance id", sp: &cfg.instanceID, allowed: 16382},
 	} {
 		s := limit.s
 		if limit.sp != nil && *limit.sp != nil {
@@ -241,8 +298,26 @@ func (cfg *cfg) validate() error {
 		}
 	}
 
+	// Brokers reject an empty transactional id with INVALID_REQUEST at
+	// InitProducerID; catch it here where the error can say why.
+	if cfg.txnID != nil && *cfg.txnID == "" {
+		return errors.New("invalid empty transactional id")
+	}
+
 	i64lt := func(l, r int64) (bool, string) { return l < r, "less" }
 	i64gt := func(l, r int64) (bool, string) { return l > r, "larger" }
+
+	// Several Durations are serialized to int32-millisecond wire fields
+	// (JoinGroup SessionTimeoutMs / RebalanceTimeoutMs, ProduceRequest
+	// TimeoutMs, InitProducerId TransactionTimeoutMs). A Duration whose
+	// millisecond value exceeds an int32 silently overflows that field when
+	// cast - e.g. a 30 day session timeout wraps to a negative wire value,
+	// and a ~50 day one wraps to a small positive value the broker quietly
+	// accepts as a completely different timeout. Java cannot hit this because
+	// its equivalent configs are int32-millisecond typed at the source; kgo
+	// takes a Duration, so the bound must be enforced here. The wire field's
+	// capacity is the only principled cap.
+	const maxWireTimeout = time.Duration(math.MaxInt32) * time.Millisecond
 	for _, limit := range []struct {
 		name    string
 		v       int64
@@ -262,10 +337,9 @@ func (cfg *cfg) validate() error {
 
 		// For batches, we want at least 512 (reasonable), and the
 		// upper limit is the max num when a uvarint transitions from 4
-		// to 5 bytes. The upper limit is also more than reasonable
-		// (256MiB).
-		{name: "max record batch bytes", v: int64(cfg.maxRecordBatchBytes), allowed: 512, badcmp: i64lt},
-		{name: "max record batch bytes", v: int64(cfg.maxRecordBatchBytes), allowed: 256 << 20, badcmp: i64gt},
+		// to 5 bytes. The upper limit is also more than reasonable (1G).
+		{name: "max record batch bytes", v: int64(cfg.maxRecordBatchBytes("")), allowed: 512, badcmp: i64lt},
+		{name: "max record batch bytes", v: int64(cfg.maxRecordBatchBytes("")), allowed: 1 << 30, badcmp: i64gt},
 
 		// We do not want the broker write bytes to be less than the
 		// record batch bytes, nor the read bytes to be less than what
@@ -273,18 +347,21 @@ func (cfg *cfg) validate() error {
 		//
 		// We cannot enforce if a single batch is larger than the max
 		// fetch bytes limit, but hopefully we do not run into that.
-		{v: int64(cfg.maxBrokerWriteBytes), allowed: int64(cfg.maxRecordBatchBytes), badcmp: i64lt, fmt: "max broker write bytes %v is erroneously less than max record batch bytes %v"},
+		{v: int64(cfg.maxBrokerWriteBytes), allowed: int64(cfg.maxRecordBatchBytes("")), badcmp: i64lt, fmt: "max broker write bytes %v is erroneously less than max record batch bytes %v"},
 		{v: int64(cfg.maxBrokerReadBytes), allowed: int64(cfg.maxBytes), badcmp: i64lt, fmt: "max broker read bytes %v is erroneously less than max fetch bytes %v"},
 
-		// 0 <= allowed concurrency
-		{name: "max concurrent fetches", v: int64(cfg.maxConcurrentFetches), allowed: 0, badcmp: i64lt},
+		{name: "max decompressed batch bytes", v: int64(cfg.maxDecompressBatchBytes), allowed: 1, badcmp: i64lt},
+		{name: "max decompressed batch bytes", v: int64(cfg.maxDecompressBatchBytes), allowed: math.MaxInt32, badcmp: i64gt},
 
-		// 1s <= request timeout overhead <= 15m
+		// -1 <= allowed concurrency (-1 is unbounded)
+		{name: "max concurrent fetches", v: int64(cfg.maxConcurrentFetches), allowed: -1, badcmp: i64lt},
+
+		// 100ms <= request timeout overhead <= 15m
 		{name: "request timeout max overhead", v: int64(cfg.requestTimeoutOverhead), allowed: int64(15 * time.Minute), badcmp: i64gt, durs: true},
-		{name: "request timeout min overhead", v: int64(cfg.requestTimeoutOverhead), allowed: int64(time.Second), badcmp: i64lt, durs: true},
+		{name: "request timeout min overhead", v: int64(cfg.requestTimeoutOverhead), allowed: int64(100 * time.Millisecond), badcmp: i64lt, durs: true},
 
-		// 1s <= conn idle <= 15m
-		{name: "conn min idle timeout", v: int64(cfg.connIdleTimeout), allowed: int64(time.Second), badcmp: i64lt, durs: true},
+		// 100ms <= conn idle <= 15m
+		{name: "conn min idle timeout", v: int64(cfg.connIdleTimeout), allowed: int64(100 * time.Millisecond), badcmp: i64lt, durs: true},
 		{name: "conn max idle timeout", v: int64(cfg.connIdleTimeout), allowed: int64(15 * time.Minute), badcmp: i64gt, durs: true},
 
 		// 10ms <= metadata <= 1hr
@@ -292,11 +369,20 @@ func (cfg *cfg) validate() error {
 		{name: "metadata min age", v: int64(cfg.metadataMinAge), allowed: int64(10 * time.Millisecond), badcmp: i64lt, durs: true},
 		{v: int64(cfg.metadataMaxAge), allowed: int64(cfg.metadataMinAge), badcmp: i64lt, fmt: "metadata max age %v is erroneously less than metadata min age %v", durs: true},
 
+		// 10ms <= preferred recheck interval <= 7d
+		{name: "recheck preferred replica interval", v: int64(cfg.recheckPreferredReplicaInterval), allowed: int64(10 * time.Millisecond), badcmp: i64lt, durs: true},
+		{name: "recheck preferred replica interval", v: int64(cfg.recheckPreferredReplicaInterval), allowed: int64(7 * 24 * time.Hour), badcmp: i64gt, durs: true},
+
 		// Some random producer settings.
 		{name: "max buffered records", v: cfg.maxBufferedRecords, allowed: 1, badcmp: i64lt},
 		{name: "max buffered bytes", v: cfg.maxBufferedBytes, allowed: 0, badcmp: i64lt},
 		{name: "linger", v: int64(cfg.linger), allowed: int64(time.Minute), badcmp: i64gt, durs: true},
 		{name: "produce timeout", v: int64(cfg.produceTimeout), allowed: int64(100 * time.Millisecond), badcmp: i64lt, durs: true},
+		{name: "produce timeout", v: int64(cfg.produceTimeout), allowed: int64(maxWireTimeout), badcmp: i64gt, durs: true},
+
+		// The transaction timeout is serialized to an int32-millisecond wire
+		// field and is otherwise unvalidated; bound it so it cannot overflow.
+		{name: "transaction timeout", v: int64(cfg.txnTimeout), allowed: int64(maxWireTimeout), badcmp: i64gt, durs: true},
 		{name: "record timeout", v: int64(cfg.recordTimeout), allowed: int64(time.Second), badcmp: func(l, r int64) (bool, string) {
 			if l == 0 {
 				return false, "" // we print nothing when things are good
@@ -314,10 +400,12 @@ func (cfg *cfg) validate() error {
 		{name: "consumer protocol length", v: int64(len(cfg.protocol)), allowed: 1, badcmp: i64lt},
 
 		{name: "session timeout", v: int64(cfg.sessionTimeout), allowed: int64(100 * time.Millisecond), badcmp: i64lt, durs: true},
+		{name: "session timeout", v: int64(cfg.sessionTimeout), allowed: int64(maxWireTimeout), badcmp: i64gt, durs: true},
 		{name: "rebalance timeout", v: int64(cfg.rebalanceTimeout), allowed: int64(100 * time.Millisecond), badcmp: i64lt, durs: true},
+		{name: "rebalance timeout", v: int64(cfg.rebalanceTimeout), allowed: int64(maxWireTimeout), badcmp: i64gt, durs: true},
 		{name: "autocommit interval", v: int64(cfg.autocommitInterval), allowed: int64(100 * time.Millisecond), badcmp: i64lt, durs: true},
 
-		{v: int64(cfg.heartbeatInterval), allowed: int64(cfg.rebalanceTimeout) * int64(time.Millisecond), badcmp: i64gt, durs: true, fmt: "heartbeat interval %v is erroneously larger than the session timeout %v"},
+		{v: int64(cfg.heartbeatInterval), allowed: int64(cfg.sessionTimeout), badcmp: i64gt, durs: true, fmt: "heartbeat interval %v is erroneously larger than the session timeout %v"},
 	} {
 		bad, cmp := limit.badcmp(limit.v, limit.allowed)
 		if bad {
@@ -334,6 +422,10 @@ func (cfg *cfg) validate() error {
 		}
 	}
 
+	if cfg.defaultProduceTopicAlways && cfg.defaultProduceTopic == "" {
+		return errors.New("invalid empty DefaultProduceTopic when using DefaultProduceTopicAlways")
+	}
+
 	if cfg.dialFn != nil {
 		if cfg.dialTLS != nil {
 			return errors.New("cannot set both Dialer and DialTLSConfig")
@@ -344,6 +436,31 @@ func (cfg *cfg) validate() error {
 		if len(cfg.partitions) != 0 {
 			return errors.New("invalid direct-partition consuming option when consuming as a group")
 		}
+	}
+
+	if len(cfg.shareGroup) > 0 {
+		if len(cfg.group) > 0 {
+			return errors.New("cannot use both ConsumerGroup and ShareGroup")
+		}
+		if len(cfg.partitions) != 0 {
+			return errors.New("invalid direct-partition consuming option when consuming as a share group")
+		}
+		if cfg.autocommitGreedy || cfg.autocommitMarks || cfg.autocommitDisable || cfg.commitCallback != nil {
+			return errors.New("autocommit options are not applicable to share groups")
+		}
+		if cfg.onLost != nil || cfg.onRevoked != nil || cfg.onAssigned != nil {
+			return errors.New("partition lifecycle callbacks are not supported with share groups")
+		}
+		if cfg.shareMaxRecords < -1 || cfg.shareMaxRecords == 0 {
+			return errors.New("ShareMaxRecords must be positive")
+		}
+		// In record-limit mode (ShareMaxRecordsStrict), restrict to
+		// a single broker per poll round to respect the record limit.
+		if cfg.shareMaxRecordsStrict && cfg.maxConcurrentFetches == -1 {
+			cfg.maxConcurrentFetches = 0
+		}
+	} else if cfg.shareMaxRecords != -1 || cfg.shareMaxRecordsStrict || cfg.shareAckCallback != nil {
+		return errors.New("ShareMaxRecords, ShareMaxRecordsStrict, and ShareAckCallback only apply when using ShareGroup")
 	}
 
 	if cfg.regex {
@@ -357,6 +474,61 @@ func (cfg *cfg) validate() error {
 			}
 			cfg.topics[re] = compiled
 		}
+		for re := range cfg.excludeTopics {
+			compiled, err := regexp.Compile(re)
+			if err != nil {
+				return fmt.Errorf("invalid regular expression %q", re)
+			}
+			cfg.excludeTopics[re] = compiled
+		}
+	} else if len(cfg.excludeTopics) > 0 {
+		return errors.New("invalid use of ConsumeExcludeTopics when not using ConsumeRegex")
+	}
+
+	// A topic literally named "" cannot exist; consuming it would spin on
+	// UNKNOWN_TOPIC metadata forever with no surfaced error. In regex mode the
+	// ConsumeTopics values are patterns ("" is a valid match-all regex), so we
+	// only reject empty names when not consuming via regex.
+	if !cfg.regex {
+		for topic := range cfg.topics {
+			if topic == "" {
+				return errors.New("invalid empty topic name in ConsumeTopics")
+			}
+			if len(topic) > maxTopicLen {
+				return fmt.Errorf("invalid long topic name of (len %d) greater than max allowed %d in ConsumeTopics", len(topic), maxTopicLen)
+			}
+		}
+	}
+	for topic, partitions := range cfg.partitions {
+		if topic == "" {
+			return errors.New("invalid empty topic name in ConsumePartitions")
+		}
+		if len(topic) > maxTopicLen {
+			return fmt.Errorf("invalid long topic name of (len %d) greater than max allowed %d in ConsumePartitions", len(topic), maxTopicLen)
+		}
+		for p, o := range partitions {
+			if p < 0 {
+				return fmt.Errorf("invalid negative partition %d for topic %q in ConsumePartitions", p, topic)
+			}
+			if o.at == atRewind {
+				return fmt.Errorf("RewindOffset is only valid as ConsumeResetOffset, not for topic %q partition %d in ConsumePartitions", topic, p)
+			}
+		}
+	}
+	if cfg.startOffset.at == atRewind {
+		return errors.New("RewindOffset is only valid as ConsumeResetOffset, not as ConsumeStartOffset")
+	}
+
+	// These options take a value; if explicitly set to "" it is a mistake (an
+	// empty transactional or instance ID is not valid). Both are *string so an
+	// explicit "" is distinguishable from unset (nil). ConsumerGroup and
+	// ShareGroup are plain strings, indistinguishable from unset, so they are
+	// not checked here.
+	if cfg.txnID != nil && *cfg.txnID == "" {
+		return errors.New("invalid empty TransactionalID")
+	}
+	if cfg.instanceID != nil && *cfg.instanceID == "" {
+		return errors.New("invalid empty InstanceID")
 	}
 
 	if cfg.topics != nil && cfg.partitions != nil {
@@ -376,10 +548,10 @@ func (cfg *cfg) validate() error {
 	if cfg.autocommitGreedy && cfg.autocommitMarks {
 		return errors.New("cannot enable both greedy autocommitting and marked autocommitting")
 	}
-	if (cfg.autocommitGreedy || cfg.autocommitDisable || cfg.autocommitMarks || cfg.setCommitCallback) && len(cfg.group) == 0 {
+	if (cfg.autocommitGreedy || cfg.autocommitDisable || cfg.autocommitMarks || cfg.commitCallback != nil) && len(cfg.group) == 0 && len(cfg.shareGroup) == 0 {
 		return errors.New("invalid autocommit options specified when a group was not specified")
 	}
-	if (cfg.setLost || cfg.setRevoked || cfg.setAssigned) && len(cfg.group) == 0 {
+	if (cfg.onLost != nil || cfg.onRevoked != nil || cfg.onAssigned != nil) && len(cfg.group) == 0 && len(cfg.shareGroup) == 0 {
 		return errors.New("invalid group partition assigned/revoked/lost functions set when a group was not specified")
 	}
 
@@ -388,6 +560,12 @@ func (cfg *cfg) validate() error {
 		return err
 	}
 	cfg.hooks = processedHooks
+
+	processedPools, err := processPools(cfg.pools)
+	if err != nil {
+		return err
+	}
+	cfg.pools = processedPools
 
 	return nil
 }
@@ -411,6 +589,25 @@ func processHooks(hooks []Hook) ([]Hook, error) {
 		}
 	}
 	return processedHooks, nil
+}
+
+// Same as the above, but for pools.
+func processPools(pools []Pool) ([]Pool, error) {
+	var processedPools []Pool
+	for _, pool := range pools {
+		if implementsAnyPool(pool) {
+			processedPools = append(processedPools, pool)
+		} else if morePools, ok := pool.([]Pool); ok {
+			more, err := processPools(morePools)
+			if err != nil {
+				return nil, err
+			}
+			processedPools = append(processedPools, more...)
+		} else {
+			return nil, errors.New("found an argument that implements no pool interfaces")
+		}
+	}
+	return processedPools, nil
 }
 
 var reVersion = regexp.MustCompile(`^[a-zA-Z0-9](?:[a-zA-Z0-9.-]*[a-zA-Z0-9])?$`)
@@ -439,7 +636,7 @@ func defaultCfg() cfg {
 
 		dialTimeout:            10 * time.Second,
 		requestTimeoutOverhead: 10 * time.Second,
-		connIdleTimeout:        20 * time.Second,
+		connIdleTimeout:        30 * time.Second,
 
 		softwareName:    "kgo",
 		softwareVersion: softwareVersion(),
@@ -447,15 +644,15 @@ func defaultCfg() cfg {
 		logger: new(nopLogger),
 
 		seedBrokers: []string{"127.0.0.1"},
-		maxVersions: kversion.Stable(),
+		maxVersions: kversion.Stable(), // kversion bumps what is returned from Stable on the same release we add support for new features to kgo
 
 		retryBackoff: func() func(int) time.Duration {
-			var rngMu sync.Mutex
+			var rngMu xsync.Mutex
 			rng := rand.New(rand.NewSource(time.Now().UnixNano()))
 			return func(fails int) time.Duration {
 				const (
 					min = 250 * time.Millisecond
-					max = 5 * time.Second / 2
+					max = 5 * time.Second
 				)
 				if fails <= 0 {
 					return min
@@ -483,6 +680,8 @@ func defaultCfg() cfg {
 		maxBrokerWriteBytes: 100 << 20, // Kafka socket.request.max.bytes default is 100<<20
 		maxBrokerReadBytes:  100 << 20,
 
+		maxDecompressBatchBytes: 1 << 30,
+
 		metadataMaxAge:     5 * time.Minute,
 		metadataMinAge:     5 * time.Second,
 		missingTopicDelete: 15 * time.Second,
@@ -495,11 +694,12 @@ func defaultCfg() cfg {
 		acks:                AllISRAcks(),
 		maxProduceInflight:  1,
 		compression:         []CompressionCodec{SnappyCompression(), NoCompression()},
-		maxRecordBatchBytes: 1000012, // Kafka max.message.bytes default is 1000012
-		maxBufferedRecords:  10000,
+		maxRecordBatchBytes: func(string) int32 { return 1000012 }, // Kafka max.message.bytes default is 1000012
+		maxBufferedRecords:  50000,
 		produceTimeout:      10 * time.Second,
 		recordRetries:       math.MaxInt64, // effectively unbounded
 		maxUnknownFailures:  4,
+		linger:              10 * time.Millisecond,
 		partitioner:         UniformBytesPartitioner(64<<10, true, true, nil),
 		txnBackoff:          20 * time.Millisecond,
 
@@ -507,14 +707,17 @@ func defaultCfg() cfg {
 		// consumer //
 		//////////////
 
-		maxWait:        5000,
+		maxWait:        math.MinInt32, // sigil: resolved by validate based on shareGroup
 		minBytes:       1,
 		maxBytes:       50 << 20,
 		maxPartBytes:   1 << 20,
-		resetOffset:    NewOffset().AtStart(),
+		startOffset:    NewOffset().AtStart(),
+		resetOffset:    RewindOffset(time.Minute),
 		isolationLevel: 0,
 
-		maxConcurrentFetches: 0, // unbounded default
+		maxConcurrentFetches: -1, // unbounded default
+
+		recheckPreferredReplicaInterval: 30 * time.Minute,
 
 		///////////
 		// group //
@@ -530,6 +733,8 @@ func defaultCfg() cfg {
 		heartbeatInterval: 3000 * time.Millisecond,
 
 		autocommitInterval: 5 * time.Second,
+
+		shareMaxRecords: -1, // sigil: not set, ShareFetch sends 500
 	}
 }
 
@@ -568,6 +773,19 @@ func WithLogger(l Logger) Opt {
 	return clientOpt{func(cfg *cfg) { cfg.logger = &wrappedLogger{l} }}
 }
 
+// WithContext sets the client to use a custom context.
+//
+// By default, the client uses context.Background.
+//
+// Canceling this context stops the client's background goroutines and fails
+// in-flight requests with ErrClientClosed, but it does not replace Close:
+// records still buffered for producing are reliably failed only by Close, and
+// a group leave is sent only by Close. Always call Close for a clean shutdown;
+// canceling this context first (to interrupt blocking calls) is fine.
+func WithContext(ctx context.Context) Opt {
+	return clientOpt{func(cfg *cfg) { cfg.ctx = ctx }}
+}
+
 // RequestTimeoutOverhead uses the given time as overhead while deadlining
 // requests, overriding the default overhead of 10s.
 //
@@ -589,12 +807,12 @@ func RequestTimeoutOverhead(overhead time.Duration) Opt {
 	return clientOpt{func(cfg *cfg) { cfg.requestTimeoutOverhead = overhead }}
 }
 
-// ConnIdleTimeout is a rough amount of time to allow connections to idle
-// before they are closed, overriding the default 20.
+// ConnIdleTimeout sets the amount of time after which an idle connection will
+// not be reused, overriding the default 30s. The connection may be closed after
+// this timeout.
 //
 // In the worst case, a connection can be allowed to idle for up to 2x this
-// time, while the average is expected to be 1.5x (essentially, a uniform
-// distribution from this interval to 2x the interval).
+// time before being closed.
 //
 // It is possible that a connection can be reaped just as it is about to be
 // written to, but the client internally retries in these cases.
@@ -691,7 +909,7 @@ func MinVersions(versions *kversion.Versions) Opt {
 
 // RetryBackoffFn sets the backoff strategy for how long to backoff for a given
 // amount of retries, overriding the default jittery exponential backoff that
-// ranges from 250ms min to 2.5s max.
+// ranges from 250ms min to 5s max.
 //
 // This (roughly) corresponds to Kafka's retry.backoff.ms setting and
 // retry.backoff.max.ms (which is being introduced with KIP-500).
@@ -700,7 +918,7 @@ func RetryBackoffFn(backoff func(int) time.Duration) Opt {
 }
 
 // RequestRetries sets the number of tries that retryable requests are allowed,
-// overriding the default of 20s.
+// overriding the default of 20.
 //
 // This option does not apply to produce requests; to limit produce request
 // retries / record retries, see RecordRetries.
@@ -745,7 +963,7 @@ func RetryTimeout(t time.Duration) Opt {
 //
 // The function is called with the request key that is being retried. While it
 // is not expected that the request key will be used, including it gives users
-// the opportinuty to have different retry timeouts for different keys.
+// the opportunity to have different retry timeouts for different keys.
 //
 // If the function returns zero, there is no retry timeout.
 //
@@ -765,12 +983,8 @@ func AllowAutoTopicCreation() Opt {
 // BrokerMaxWriteBytes upper bounds the number of bytes written to a broker
 // connection in a single write, overriding the default 100MiB.
 //
-// This number corresponds to the a broker's socket.request.max.bytes, which
+// This number corresponds to the broker's socket.request.max.bytes, which
 // defaults to 100MiB.
-//
-// The only Kafka request that could come reasonable close to hitting this
-// limit should be produce requests, and thus this limit is only enforced for
-// produce requests.
 func BrokerMaxWriteBytes(v int32) Opt {
 	return clientOpt{func(cfg *cfg) { cfg.maxBrokerWriteBytes = v }}
 }
@@ -783,6 +997,20 @@ func BrokerMaxWriteBytes(v int32) Opt {
 // response should run the risk of hitting this limit.
 func BrokerMaxReadBytes(v int32) Opt {
 	return clientOpt{func(cfg *cfg) { cfg.maxBrokerReadBytes = v }}
+}
+
+// MaxDecompressBatchBytes sets the maximum size a fetched batch may
+// decompress to, overriding the default of 1 GiB (1 << 30). This also
+// caps the uncompressed size of a batch that [StreamingCompression]
+// merges.
+//
+// If a batch would decompress past this bound, the client stops consuming
+// the partition, PollFetches returns [ErrDecompressTooLarge], and the
+// partition is not fetched again until you [SetOffsets] past the batch.
+//
+// This option does not apply to custom decompressors, you must bound them.
+func MaxDecompressBatchBytes(n int) Opt {
+	return clientOpt{func(cfg *cfg) { cfg.maxDecompressBatchBytes = n }}
 }
 
 // MetadataMaxAge sets the maximum age for the client's cached metadata,
@@ -817,10 +1045,25 @@ func SASL(sasls ...sasl.Mechanism) Opt {
 // Hooks can be used to layer in metrics (such as Prometheus hooks) or anything
 // else. The client will call all hooks in order. See the Hooks interface for
 // more information, as well as any interface that contains "Hook" in the name
-// to know the available hooks. A single hook can implement zero or all hook
+// to know the available hooks. A single hook can implement any or all hook
 // interfaces, and only the hooks that it implements will be called.
 func WithHooks(hooks ...Hook) Opt {
 	return clientOpt{func(cfg *cfg) { cfg.hooks = append(cfg.hooks, hooks...) }}
+}
+
+// WithPools sets memory pools to use wherever relevant.
+//
+// Pools can be used to optimize memory usage for data that is frequently
+// thrown away after a short usage. For a list of all supported pools, look at
+// the documentation for any interface that begins with "Pool". Multiple pools
+// may be used; the first pool that is received from is the first pull put back
+// into. A single pool can implement any or all pool interfaces.
+//
+// If you use pools for fetching, the record Context field will be populated.
+// This field is used for recycling the underlying memory once Recycle is
+// called; do not clear the field.
+func WithPools(pools ...Pool) Opt {
+	return clientOpt{func(cfg *cfg) { cfg.pools = append(cfg.pools, pools...) }}
 }
 
 // ConcurrentTransactionsBackoff sets the backoff interval to use during
@@ -850,6 +1093,82 @@ func ConsiderMissingTopicDeletedAfter(t time.Duration) Opt {
 	return clientOpt{func(cfg *cfg) { cfg.missingTopicDelete = t }}
 }
 
+// OnRebootstrapRequired sets the function to call when a metadata response has
+// the REBOOTSTRAP_REQUIRED errored. The function should return new seed
+// brokers for the client to use, or an error. Internally, the client will then
+// call UpdateSeedBrokers with the seeds you return. All other live connections
+// to brokers are stopped and active requests are failed.
+//
+// The same function is called when a broker answers REBOOTSTRAP_REQUIRED to
+// the ApiVersions request (KIP-1242, Kafka 4.4). The client names the cluster
+// and broker it expects on every connection, and a broker that is not the
+// node the client says it should be answers REBOOTSTRAP_REQUIRED. In that
+// case the client drops all discovered brokers and rediscovers the cluster
+// from the seeds whether or not this option is set; the option only lets you
+// replace the seeds first.
+//
+// The REBOOTSTRAP_REQUIRED error was introduced in Kafka 4.0, as a way for
+// Kafka to tell the client that the client needs to stop all non seed broker
+// connections to stop and for the client to query the seed brokers again.
+// Franz-go by default already periodically sends a request to a seed broker
+// to prevent a scenario where all previously discovered brokers are down
+// or unavailable, so this client does not have as much of a need for
+// REBOOTSTRAP_REQUIRED. That said, this function can be useful if Kafka knows
+// the client should specifically talk to seed brokers next, and this function
+// allows you a chance to update your seed brokers at the same time. If you
+// do not want to update your seed brokers, you can just return the same value
+// that you use in your [SeedBrokers] configuration option.
+//
+// You can read KIP-1102 for more info about this option.
+func OnRebootstrapRequired(fn func() ([]string, error)) Opt {
+	return clientOpt{func(cfg *cfg) { cfg.onRebootstrapRequired = fn }}
+}
+
+// DisableClientMetrics opts out of collecting and sending client metrics to
+// the broker (if the broker supports receiving client metrics). By default,
+// clients are recommended to gather a small set of metrics to help cluster
+// operators debug client issues (rather than relying on clients which may not
+// be instrumented at all).
+//
+// For more details on client metrics, see KIP-714.
+func DisableClientMetrics() Opt {
+	return clientOpt{func(cfg *cfg) { cfg.disableClientMetrics = true }}
+}
+
+// UserMetricsFn sets the function to call to add user metrics when rolling up
+// client metrics to send to the broker. Every metric rollup, fn is called and
+// returns an iterator. All metrics returned from the iterator are included in
+// the client metric aggregation and are sent to the broker. It is your
+// responsibility to ensure the metric name is formatted correctly (namespaced
+// and following OpenTelemetry format), and you need to ensure your Sum metrics
+// are monotonically increasing. See the documentation on [Metric] for more
+// details.
+//
+// For more details about the client sending metrics, see KIP-714. For more
+// details about enhancing client metrics with user metrics, see KIP-1076.
+func UserMetricsFn(fn func() iter.Seq[Metric]) Opt {
+	return clientOpt{func(cfg *cfg) { cfg.userMetrics = fn }}
+}
+
+// AlwaysRetryEOF switches the client to *always* retry EOF.
+//
+// By default, if an EOF is experienced on the FIRST request being written to
+// or read from a connection, the client does not retry on the error. EOFs are
+// encountered for many reasons, and the client has no information available as
+// to what exact reason the EOF was encountered. If your configuration is
+// correct, then EOF is usually experienced during timeouts, or when you have
+// some high load systems and connections are being cut for some reason, etc.
+// If your configuration is incorrect (on the client or on the broker), EOF can
+// be experienced due to some TLS settings mismatch or missing SASL
+// credentials, and it's very hard to debug EOF in this case. Thus, after much
+// feedback, the client was changed to assume an EOF experienced immediately
+// means invalid configuration. If you *know* your configuration is correct,
+// this option opts into always retrying EOF, allowing requests to retry and
+// succeed as they normally should on very busy systems.
+func AlwaysRetryEOF() Opt {
+	return clientOpt{func(cfg *cfg) { cfg.alwaysRetryEOF = true }}
+}
+
 ////////////////////////////
 // PRODUCER CONFIGURATION //
 ////////////////////////////
@@ -861,6 +1180,13 @@ func ConsiderMissingTopicDeletedAfter(t time.Duration) Opt {
 // cannot be produced and will be failed immediately.
 func DefaultProduceTopic(t string) ProducerOpt {
 	return producerOpt{func(cfg *cfg) { cfg.defaultProduceTopic = t }}
+}
+
+// DefaultProduceTopicAlways sets the client to ALWAYS produce to the
+// [DefaultProduceTopic], overriding any Topic field that may be present
+// in the Record when producing.
+func DefaultProduceTopicAlways() ProducerOpt {
+	return producerOpt{func(cfg *cfg) { cfg.defaultProduceTopicAlways = true }}
 }
 
 // Acks represents the number of acks a broker leader must have before
@@ -903,9 +1229,42 @@ func RequiredAcks(acks Acks) ProducerOpt {
 // IDEMPOTENT_WRITE permission on CLUSTER (pre Kafka 3.0), and not all clients
 // can have that permission.
 //
+// If the goal is to allow cancellation of in-flight records while keeping
+// idempotent deduplication, see [AllowIdempotentProduceCancellation] instead.
+//
 // This option is incompatible with specifying a transactional id.
 func DisableIdempotentWrite() ProducerOpt {
 	return producerOpt{func(cfg *cfg) { cfg.disableIdempotency = true }}
+}
+
+// AllowIdempotentProduceCancellation permits cancellation of in-flight
+// idempotent records, at the cost of breaking idempotency's
+// duplicate-avoidance guarantee.
+//
+// When a record is in-flight, the client cannot tell "the broker never
+// received it" from "the broker wrote it but the reply was lost".
+// Cancelling at this point leaves the client's idempotent sequence
+// window inconsistent with the broker: once cancelled records are
+// failed to the user, the client bumps its producer epoch before
+// producing again. A
+// subsequent application-level retry of the cancelled record races
+// against what the broker may already have stored - the broker cannot
+// dedupe it, and you can get duplicates. By default, the client refuses
+// to cancel in this state and instead waits for the record's outcome
+// so idempotency holds.
+//
+// With this option, context cancellation, RecordDeliveryTimeout, and
+// RecordRetries exhaustion are allowed to fail in-flight records.
+// Idempotent dedupe continues to protect the client's own internal
+// retry path, but any cancelled record that the application re-produces
+// may land on the broker twice.
+//
+// Use this when time-bounded delivery matters more than
+// duplicate-avoidance.
+//
+// This option is incompatible with specifying a transactional id.
+func AllowIdempotentProduceCancellation() ProducerOpt {
+	return producerOpt{func(cfg *cfg) { cfg.allowIdempotentProduceCancellation = true }}
 }
 
 // MaxProduceRequestsInflightPerBroker changes the number of allowed produce
@@ -922,16 +1281,34 @@ func MaxProduceRequestsInflightPerBroker(n int) ProducerOpt {
 // ProducerBatchCompression sets the compression codec to use for producing
 // records.
 //
-// Compression is chosen in the order preferred based on broker support.  For
-// example, zstd compression was introduced in Kafka 2.1, so the preference
-// can be first zstd, fallback snappy, fallback none.
+// Compression is chosen in the order preferred based on broker support. For
+// example, zstd compression was introduced in Kafka 2.1, so the preference can
+// be first zstd, fallback snappy, fallback none.
 //
-// The default preference is [snappy, none], which should be fine for all old
-// consumers since snappy compression has existed since Kafka 0.8.0.  To use
-// zstd, your brokers must be at least 2.1 and all consumers must be upgraded
-// to support decoding zstd records.
+// The default preference is [snappy, none]. Snappy has been part of the Kafka
+// protocol since Kafka 0.8.0, but some clients only decode it when an optional
+// library is installed (for example, ruby-kafka needs the snappy gem). Make sure
+// every consumer of your topics can decode the codecs you produce with, or use
+// [NoCompression] to disable compression. To use zstd, your brokers must be at
+// least 2.1 and all consumers must be upgraded to support decoding zstd records.
+//
+// A batch is only sent compressed if compressing makes it smaller, so small or
+// incompressible batches go out uncompressed even with a codec configured.
+//
+// Alternatively, if you want finer control over compression you can use
+// [WithCompressor] for complete control.
 func ProducerBatchCompression(preference ...CompressionCodec) ProducerOpt {
 	return producerOpt{func(cfg *cfg) { cfg.compression = preference }}
+}
+
+// WithCompressor allows you to completely control how produce batches are
+// compressed, allowing you to use alternative libraries than what franz-go
+// supports, allowing you to have more control over memory & pooling, and
+// other benefits. It is recommended to just use [ProducerBatchCompression]
+// for simplicity (or specify nothing, which opts into snappy by default).
+// The client default compressor is the [DefaultCompressor].
+func WithCompressor(compressor Compressor) ProducerOpt {
+	return producerOpt{func(cfg *cfg) { cfg.compressor = compressor }}
 }
 
 // ProducerBatchMaxBytes upper bounds the size of a record batch, overriding
@@ -942,18 +1319,38 @@ func ProducerBatchCompression(preference ...CompressionCodec) ProducerOpt {
 // many record batches for many topics.
 //
 // If a single record encodes larger than this number (before compression), it
-// will will not be written and a callback will have the appropriate error.
+// will not be written and a callback will have the appropriate error.
 //
 // Note that this is the maximum size of a record batch before compression. If
 // a batch compresses poorly and actually grows the batch, the uncompressed
 // form will be used.
+//
+// For per-topic control, see [ProducerBatchMaxBytesFn].
 func ProducerBatchMaxBytes(v int32) ProducerOpt {
-	return producerOpt{func(cfg *cfg) { cfg.maxRecordBatchBytes = v }}
+	return ProducerBatchMaxBytesFn(func(string) int32 { return v })
+}
+
+// ProducerBatchMaxBytesFn is the functional form of [ProducerBatchMaxBytes]:
+// it returns the per-batch byte cap for the given topic, overriding the
+// default 1,000,012 bytes. This is useful when different topics have
+// different max.message.bytes configurations on the broker.
+//
+// The function is called once when a partition is first discovered and the
+// result is cached on the per-partition record buffer - it is NOT consulted
+// per record or per batch, and topic-config changes at runtime are not
+// picked up until partition state is rebuilt. Return a value in
+// [512, 1<<30]; returning a value outside that range for a specific topic
+// will cause produces to that topic to fail (config validation only checks
+// the return for the empty-topic at client construction).
+//
+// For a static limit applied to all topics, see [ProducerBatchMaxBytes].
+func ProducerBatchMaxBytesFn(fn func(string) int32) ProducerOpt {
+	return producerOpt{func(cfg *cfg) { cfg.maxRecordBatchBytes = fn }}
 }
 
 // MaxBufferedRecords sets the max amount of records the client will buffer,
 // blocking produces until records are finished if this limit is reached.
-// This overrides the default of 10,000.
+// This overrides the default of 50,000.
 func MaxBufferedRecords(n int) ProducerOpt {
 	return producerOpt{func(cfg *cfg) { cfg.maxBufferedRecords = int64(n) }}
 }
@@ -979,6 +1376,26 @@ func MaxBufferedBytes(n int) ProducerOpt {
 // the default UniformBytesPartitioner(64KiB, true, true, nil).
 func RecordPartitioner(partitioner Partitioner) ProducerOpt {
 	return producerOpt{func(cfg *cfg) { cfg.partitioner = partitioner }}
+}
+
+// RackAwarePartitioning prefers partitions whose leader is in this client's
+// rack when producing records that do not require a consistent partition
+// (unkeyed records, with the default partitioner), overriding the default of
+// considering every partition. This implements KIP-1123. [Rack] must also be
+// set; this option does nothing otherwise.
+//
+// Producing to a same-rack leader avoids cross rack, and often cross
+// datacenter, traffic. If no leader is in your rack, every partition is
+// considered. The filtering happens before your partitioner is consulted, so
+// this works with any partitioner, not only the default one as in the Java
+// client. Records that your partitioner requires consistency for (keyed
+// records, by default) are never filtered.
+//
+// Note that this skews which partitions receive records: if your producers are
+// not spread across racks in the same proportion as partition leaders, the
+// partitions led from racks with more producers receive more records.
+func RackAwarePartitioning() ProducerOpt {
+	return producerOpt{func(cfg *cfg) { cfg.rackAwarePartitioning = true }}
 }
 
 // ProduceRequestTimeout sets how long Kafka broker's are allowed to respond to
@@ -1017,16 +1434,18 @@ func RecordRetries(n int) ProducerOpt {
 }
 
 // UnknownTopicRetries sets the number of times a record can fail with
-// UNKNOWN_TOPIC_OR_PARTITION, overriding the default 4.
+// UNKNOWN_TOPIC_OR_PARTITION or UNKNOWN_TOPIC_ID, overriding the default 4.
 //
 // This is a separate limit from RecordRetries because unknown topic or
 // partition errors should only happen if the topic does not exist. It is
 // pointless for the client to continue producing to a topic that does not
 // exist, and if we repeatedly see that the topic does not exist across
 // multiple metadata queries (which are going to different brokers), then we
-// may as well stop trying and fail the records.
+// may as well stop trying and fail the records. The count is reset whenever
+// a produce to the partition succeeds; errors other than the two unknown
+// topic errors leave it unchanged.
 //
-// If this is -1, the client never fails records with this error.
+// If this is -1, the client never fails records with these errors.
 func UnknownTopicRetries(n int) ProducerOpt {
 	return producerOpt{func(cfg *cfg) { cfg.maxUnknownFailures = int64(n) }}
 }
@@ -1056,17 +1475,8 @@ func ProducerOnDataLossDetected(fn func(string, int32)) ProducerOpt {
 // ProducerLinger sets how long individual topic partitions will linger waiting
 // for more records before triggering a request to be built.
 //
-// Note that this option should only be used in low volume producers. The only
-// benefit of lingering is to potentially build a larger batch to reduce cpu
-// usage on the brokers if you have many producers all producing small amounts.
-//
 // If a produce request is triggered by any topic partition, all partitions
 // with a possible batch to be sent are used and all lingers are reset.
-//
-// As mentioned, the linger is specific to topic partition. A high volume
-// producer will likely be producing to many partitions; it is both unnecessary
-// to linger in this case and inefficient because the client will have many
-// timers running (and stopping and restarting) unnecessarily.
 func ProducerLinger(linger time.Duration) ProducerOpt {
 	return producerOpt{func(cfg *cfg) { cfg.linger = linger }}
 }
@@ -1078,6 +1488,34 @@ func ProducerLinger(linger time.Duration) ProducerOpt {
 // have already been produced and not flushed will return ErrMaxBuffered.
 func ManualFlushing() ProducerOpt {
 	return producerOpt{func(cfg *cfg) { cfg.manualFlushing = true }}
+}
+
+// StreamingCompression opts the client into compressing as many batches as
+// possible together when producing. By default, the client creates batches
+// internally up to ProducerBatchMaxBytes in size, and each of these batches
+// goes into its own produce request. With streaming compression, the client
+// compresses all batches available when a produce request is about to be
+// cut, up until the point that the next batch would exceed
+// ProducerBatchMaxBytes. This effectively changes the max bytes option from
+// bounding uncompressed bytes to bounding compressed bytes.
+//
+// The two potential downsides of this option are:
+//
+//   - Consumers cannot bound how much memory they use as well, because a
+//     consumer cannot ask "I want only 1MiB per partition uncompressed":
+//     consumers can only ask for batch sizes and do not know how large a
+//     batch will inflate to.
+//   - The client hard codes compression overhead; if the client gets it
+//     wrong and the compressed batch exceeds ProducerBatchMaxBytes, the
+//     client backs out of streaming compression permanently and logs a
+//     warning for you to create an issue.
+//
+// Streaming compression is recommended for high throughput producers whose
+// consumers can afford the larger decompressed batches. Streaming compression
+// is not supported if you use a custom compressor; using one will make this
+// option a no-op.
+func StreamingCompression() ProducerOpt {
+	return producerOpt{func(cfg *cfg) { cfg.streamCompression = true }}
 }
 
 // RecordDeliveryTimeout sets a rough time of how long a record can sit around
@@ -1099,7 +1537,7 @@ func ManualFlushing() ProducerOpt {
 // only to produce a later one successfully. This also allows for easier
 // sequence number ordering internally.
 //
-// The timeout is only evaluated evaluated before writing a request or after a
+// The timeout is only evaluated before writing a request or after a
 // produce response. Thus, a sink backoff may delay record timeout slightly.
 //
 // This option is roughly equivalent to delivery.timeout.ms.
@@ -1113,8 +1551,8 @@ func RecordDeliveryTimeout(timeout time.Duration) ProducerOpt {
 // For Kafka-to-Kafka transactions, the transactional ID is only one half of
 // the equation. You must also assign a group to consume from.
 //
-// To produce transactionally, you first BeginTransaction, then produce records
-// consumed from a group, then you EndTransaction. All records produced outside
+// To produce transactionally, you first [BeginTransaction], then produce records
+// consumed from a group, then you [EndTransaction]. All records produced outside
 // of a transaction will fail immediately with an error.
 //
 // After producing a batch, you must commit what you consumed. Auto committing
@@ -1139,9 +1577,9 @@ func TransactionalID(id string) ProducerOpt {
 // default 40s. It is a good idea to keep this less than a group's session
 // timeout, so that a group member will always be alive for the duration of a
 // transaction even if connectivity dies. This helps prevent a transaction
-// finishing after a rebalance, which is problematic pre-Kafka 2.5. If you
-// are on Kafka 2.5+, then you can use the RequireStableFetchOffsets option
-// when assigning the group, and you can set this to whatever you would like.
+// finishing after a rebalance, which is problematic pre-Kafka 2.5. On Kafka
+// 2.5+, the client always requires stable fetch offsets (KIP-447), so you
+// can set this to whatever you would like.
 //
 // Transaction timeouts begin when the first record is produced within a
 // transaction, not when a transaction begins.
@@ -1155,9 +1593,13 @@ func TransactionTimeout(timeout time.Duration) ProducerOpt {
 
 // FetchMaxWait sets the maximum amount of time a broker will wait for a
 // fetch response to hit the minimum number of required bytes before returning,
-// overriding the default 5s.
+// overriding the default 5s (or 500ms when [ShareGroup] is set).
 //
 // This corresponds to the Java fetch.max.wait.ms setting.
+//
+// For share consumers, values above 500ms are not recommended: while a
+// ShareFetch is in flight, no acks can be sent to the broker, so a long
+// MaxWait stalls ack delivery for that entire window.
 func FetchMaxWait(wait time.Duration) ConsumerOpt {
 	return consumerOpt{func(cfg *cfg) { cfg.maxWait = int32(wait.Milliseconds()) }}
 }
@@ -1223,61 +1665,137 @@ func FetchMaxPartitionBytes(b int32) ConsumerOpt {
 // broker that has new data. For high throughput topics, or if the allowed
 // concurrent fetches is large enough, this should not be a concern.
 //
-// A value of 0 implies the allowed concurrency is unbounded and will be
-// limited only by the number of brokers in the cluster.
+// Negative values imply unlimited concurrent fetches (bounded by the number of
+// brokers in the cluster). A value of 0 means that a single fetch is allowed
+// only when you poll - there is no fetch buffering.
 func MaxConcurrentFetches(n int) ConsumerOpt {
 	return consumerOpt{func(cfg *cfg) { cfg.maxConcurrentFetches = n }}
 }
 
-// ConsumeResetOffset sets the offset to start consuming from, or if
-// OffsetOutOfRange is seen while fetching, to restart consuming from. The
-// default is NewOffset().AtStart(), i.e., the earliest offset.
+// ConsumeStartOffset sets the offset to start consuming from when consuming a
+// partition for the first time, overriding the default of
+// NewOffset().AtStart(), i.e., start processing a partition from the earliest
+// offset.
 //
-// For direct consumers, this is the offset that partitions begin to consume
-// from. For group consumers, this is the offset that partitions begin to
-// consume from if a partition has no commits. If partitions have commits, the
-// commit offset is used. While fetching, if OffsetOutOfRange is encountered,
-// the partition resets to ConsumeResetOffset. Using [NoResetOffset] stops
-// consuming a partition if the client encounters OffsetOutOfRange. Using
-// [Offset.AtCommitted] prevents consuming a partition in a group if the
-// partition has no prior commits.
+// If you use an exact or relative offsets and the offset ends up out of range,
+// the client chooses the nearest of either the log start offset or the log end
+// offset. For example, using At(3) when the partition starts at 8 results in
+// the partition being consumed from offset 8.
 //
-// If you use an exact offset or relative offsets and the offset ends up out of
-// range, the client chooses the nearest of either the log start offset or the
-// high watermark: using At(3) when the partition starts at 8 results in the
-// partition being consumed from offset 8.
+// For group consuming, you can use [Offset.AtCommitted] to prevent starting
+// consuming a partition in a group if the partition has no prior commits.
 //
-// In short form, the following determines the offset for when a partition is
-// seen for the first time, or reset while fetching:
+// The following determines the offset for when a partition is seen for the
+// first time:
 //
-//	reset at start?                        => log start offset
-//	reset at end?                          => high watermark
-//	reset at exact?                        => this exact offset (3 means offset 3)
-//	reset relative?                        => the above, + / - the relative amount
-//	reset exact or relative out of bounds? => nearest boundary (start or end)
-//	reset after millisec?                  => high watermark, or first offset after millisec if one exists
+//	at start?                         => start at the log start offset
+//	at end?                           => start at the log end offset
+//	at exact?                         => start at an exact offset (3 means offset 3)
+//	relative?                         => start at the above, + / - the relative amount
+//	exact/relative are out of bounds? => start at the nearest boundary (start or end)
+//	after millisec?                   => start at first offset after millisec if one exists, else log end offset
+//	LookbackOffset(d)?                => start d before the newest record
 //
-// To match Kafka's auto.offset.reset,
+// To match Kafka's auto.offset.reset which is used for both the start offset
+// and the reset offset,
 //
+//	LookbackOffset(d)         == auto.offset.reset "by_duration"
 //	NewOffset().AtStart()     == auto.offset.reset "earliest"
 //	NewOffset().AtEnd()       == auto.offset.reset "latest"
 //	NewOffset().AtCommitted() == auto.offset.reset "none"
 //
-// With the above, make sure to use NoResetOffset() if you want to stop
-// consuming when you encounter OffsetOutOfRange. It is highly recommended
-// to read the docs for all Offset methods to see a few other alternatives.
-func ConsumeResetOffset(offset Offset) ConsumerOpt {
-	return consumerOpt{func(cfg *cfg) { cfg.resetOffset = offset }}
+// This option only sets the start offset. [ConsumeResetOffset] handles every
+// OffsetOutOfRange, whether or not this option is set. The one exception is a
+// [NoResetOffset] start offset, including [Offset.AtCommitted]: as those
+// document, OffsetOutOfRange is then fatal.
+func ConsumeStartOffset(offset Offset) ConsumerOpt {
+	return consumerOpt{func(cfg *cfg) { cfg.startOffset, cfg.setStartOffset = offset, true }}
 }
 
-// Rack specifies where the client is physically located and changes fetch
-// requests to consume from the closest replica as opposed to the leader
-// replica.
+// ConsumeResetOffset sets where to resume consuming when the client detects
+// that the broker lost data at a point the client cannot determine,
+// overriding the default of RewindOffset(time.Minute).
+//
+// When the client has a leader epoch to validate against, it first asks the
+// broker with OffsetForLeaderEpoch where the log diverged and resumes exactly
+// there. This option is used in the three cases where the client cannot
+// locate the loss:
+//
+//   - The broker replied OffsetOutOfRange for an offset past the log end: the
+//     broker lost data, and the client had no leader epoch to validate against
+//     (with one, OffsetForLeaderEpoch catches this first).
+//   - The broker replied OffsetOutOfRange for an offset that is back within
+//     the log: the broker lost data, and by the time the client asked where
+//     the log ends, producers had written enough for the offset to be in
+//     range again.
+//   - OffsetForLeaderEpoch replied that the broker has no record of the epoch
+//     the client consumed at, so the broker cannot say where the log diverged.
+//
+// Each of these cases reports an [ErrDataLoss]. If instead the client fell
+// below the log start, it resumes at the log start: every record that still
+// exists is one it never consumed.
+//
+// This option also decides how an OffsetOutOfRange error is handled for a
+// partition that has not consumed anything yet. This happens when a committed
+// or requested offset is no longer in the log, most often a consumer resuming
+// a commit that fell below the log start. In this case, a RewindOffset resumes
+// from the log start.
+//
+// The default resumes at the first record stamped one minute before the last
+// consumed record. The client cannot know exactly where to resume to avoid
+// missing data: a larger rewind reduces your chance of skipping data but
+// increases the amount you may re-process. See [RewindOffset].
+//
+// To match Kafka's auto.offset.reset,
+//
+//	RewindOffset(d)       == the default, with d of a minute; Kafka has no equivalent
+//	LookbackOffset(d)     == "by_duration": keep the last d of the log
+//	NewOffset().AtStart() == "earliest": never skip, at the cost of re-reading the log
+//	NewOffset().AtEnd()   == "latest": skip whatever was lost
+//	NoResetOffset()       == "none": the partition is fatal on any OffsetOutOfRange
+//
+// An exact or relative offset is bounded within the log: At(3) when the
+// partition starts at 8 resumes at offset 8.
+//
+// For historical compatibility, this option also sets [ConsumeStartOffset] if
+// you do not set it yourself (unless you use RewindOffset, in which case the
+// start offset stays at the start).
+func ConsumeResetOffset(offset Offset) ConsumerOpt {
+	return consumerOpt{func(cfg *cfg) { cfg.resetOffset, cfg.setResetOffset = offset, true }}
+}
+
+// Rack specifies where the client is physically located. Brokers configured
+// with a rack aware replica selector use this to serve fetches from the
+// closest replica rather than the leader; by default, brokers serve every
+// fetch from the leader and this changes nothing about fetching.
 //
 // Consuming from a preferred replica can increase latency but can decrease
-// cross datacenter costs. See KIP-392 for more information.
+// cross datacenter costs. See KIP-392 for more information, and see
+// [BalanceRacks] to also take racks into account when assigning partitions
+// or [RackAwarePartitioning] to prefer same-rack leaders when producing.
 func Rack(rack string) ConsumerOpt {
 	return consumerOpt{func(cfg *cfg) { cfg.rack = rack }}
+}
+
+// BalanceRacks makes the range and sticky balancers prefer giving a member
+// partitions whose leader is in the member's rack (KIP-881). [Rack] must
+// also be set. Set both on every member, since whichever member leads the
+// group computes the assignment.
+//
+// Brokers serve every fetch from the leader by default, so the leader's rack
+// decides whether a fetch crosses zones. Set neither option if your
+// consumers and brokers share a zone, or if cross zone traffic does not
+// matter to you. Set only Rack if your brokers use a rack aware replica
+// selector (KIP-392): fetches are then served from a replica in your rack
+// where one exists, and assigning partitions by the leader's rack would
+// gain nothing. Set both if brokers serve fetches from the leader and your
+// consumers span zones: each member is then assigned partitions whose
+// leader is in its own zone wherever an even balance allows. Turning this
+// on in a running group reassigns, at its next rebalance, every partition
+// held by a member in a different zone from the partition's leader, since
+// placing by zone outranks keeping partitions where they were.
+func BalanceRacks() ConsumerOpt {
+	return consumerOpt{func(cfg *cfg) { cfg.balanceRacks = true }}
 }
 
 // IsolationLevel controls whether uncommitted or only committed records are
@@ -1337,7 +1855,18 @@ func ConsumePartitions(partitions map[string]map[int32]Offset) ConsumerOpt {
 }
 
 // ConsumeRegex sets the client to parse all topics passed to ConsumeTopics as
-// regular expressions.
+// regular expressions. You can further use ConsumeExcludeTopics to exclude
+// topics that would match any ConsumeTopics regex.
+//
+// A regular expression matches anywhere in a topic name, the same as Go's
+// MatchString: "foo" matches "foo", "foobar", and "barfoo". Anchor with ^ and
+// $ to match an entire name. A regex client never consumes internal topics
+// such as __consumer_offsets; consume those from a client without
+// ConsumeRegex. The one exception to this is the next-gen consumer group
+// protocol, where if you don't use ConsumeExcludeTopics, the broker resolves
+// the regex and may include internal topics. ConsumeExcludeTopics forces
+// client-side regex evaluation because the next-gen protocol does not yet
+// support exclude regexes.
 //
 // When consuming via regex, every metadata request loads *all* topics, so that
 // all topics can be passed to any regular expressions. Every topic is
@@ -1347,9 +1876,32 @@ func ConsumeRegex() ConsumerOpt {
 	return consumerOpt{func(cfg *cfg) { cfg.regex = true }}
 }
 
+// ConsumeExcludeTopics sets topics to exclude when using regex consumption.
+// This option only has effect when ConsumeRegex is enabled.
+//
+// Topics matching any of the provided regular expressions will be excluded from
+// consumption, even if they match patterns provided to ConsumeTopics.
+//
+// When using the next-gen consumer group protocol (not yet enabled by default),
+// the heartbeat's SubscribedTopicRegex field is include-only with no exclude
+// counterpart. If exclude topics are configured, the client resolves regex
+// matching locally and sends explicit topic names instead. This means new
+// topics matching the include regex are discovered on the next metadata
+// refresh rather than immediately by the broker.
+func ConsumeExcludeTopics(topics ...string) ConsumerOpt {
+	return consumerOpt{func(cfg *cfg) {
+		if cfg.excludeTopics == nil {
+			cfg.excludeTopics = make(map[string]*regexp.Regexp, len(topics))
+		}
+		for _, topic := range topics {
+			cfg.excludeTopics[topic] = nil
+		}
+	}}
+}
+
 // DisableFetchSessions sets the client to not use fetch sessions (Kafka 1.0+).
 //
-// A "fetch session" is is a way to reduce bandwidth for fetch requests &
+// A "fetch session" is a way to reduce bandwidth for fetch requests &
 // responses, and to potentially reduce the amount of work that brokers have to
 // do to handle fetch requests. A fetch session opts into the broker tracking
 // some state of what the client is interested in. For example, say that you
@@ -1397,6 +1949,16 @@ func ConsumePreferringLagFn(fn PreferLagFn) ConsumerOpt {
 	return consumerOpt{func(cfg *cfg) { cfg.preferLagFn = fn }}
 }
 
+// WithDecompressor allows you to completely control how fetch batches are
+// decompressed, allowing you to use alternative libraries than what franz-go
+// supports, allowing you to have more control over memory & pooling, and other
+// benefits. The client default compressor is the [DefaultDecompressor]. A
+// [DefaultDecompressor] passed here is rebuilt internally with
+// [MaxDecompressBatchBytes].
+func WithDecompressor(decompressor Decompressor) ConsumerOpt {
+	return consumerOpt{func(cfg *cfg) { cfg.decompressor = decompressor }}
+}
+
 // KeepRetryableFetchErrors switches the client to always return any retryable
 // broker error when fetching, rather than stripping them. By default, the
 // client strips retryable errors from fetch responses; these are usually
@@ -1409,6 +1971,25 @@ func ConsumePreferringLagFn(fn PreferLagFn) ConsumerOpt {
 // errors being returned in fetches (and ignore the other errors).
 func KeepRetryableFetchErrors() ConsumerOpt {
 	return consumerOpt{func(cfg *cfg) { cfg.keepRetryableFetchErrors = true }}
+}
+
+// DisableFetchCRCValidation disables crc32 checksum validation when fetching.
+// This should only be used if you are working with a broker that does not
+// properly support CRCs in record batches.
+func DisableFetchCRCValidation() ConsumerOpt {
+	return consumerOpt{func(cfg *cfg) { cfg.disableFetchCRCValidation = true }}
+}
+
+// RecheckPreferredReplicaInterval configures how long the consumer should
+// fetch from a preferred replica before switching back to the leader.
+// Periodically switching back to the leader allows the leader to re-choose a
+// perhaps better preferred replica (say you added a new cluster, or added
+// nodes to an existing cluster, or something else changed). The consumer also
+// switches back to the leader if a fetch to the preferred replica fails.
+//
+// The default interval is 30 minutes.
+func RecheckPreferredReplicaInterval(interval time.Duration) ConsumerOpt {
+	return consumerOpt{func(cfg *cfg) { cfg.recheckPreferredReplicaInterval = interval }}
 }
 
 //////////////////////////////////
@@ -1430,6 +2011,67 @@ func ConsumerGroup(group string) GroupOpt {
 	return groupOpt{func(cfg *cfg) { cfg.group = group }}
 }
 
+// ShareGroup sets the share group for the client to join and consume in.
+// Share groups (KIP-932) provide queue-like semantics: the broker controls
+// record delivery and offset management.
+//
+// This is mutually exclusive with ConsumerGroup and ConsumePartitions.
+//
+// For existing topics to be consumable via a share group, the group-level
+// configuration share.auto.offset.reset must be set using
+// IncrementalAlterConfigs with resource type GROUP. Without this, share
+// groups default to "latest" and only records produced after the group
+// begins consuming are delivered.
+//
+// The broker ties a share session to one connection and releases every
+// record you hold when that connection closes. If you hold records without
+// polling, ack or renew (AckRenew) them within ConnIdleTimeout, otherwise
+// the idle connection can be closed and the records delivered to another
+// member.
+func ShareGroup(group string) GroupOpt {
+	return groupOpt{func(cfg *cfg) { cfg.shareGroup = group }}
+}
+
+// ShareMaxRecords sets the MaxRecords and BatchSize fields in ShareFetch
+// requests, overriding the default of 500.
+//
+// This option only applies when using [ShareGroup].
+func ShareMaxRecords(n int32) GroupOpt {
+	return groupOpt{func(cfg *cfg) { cfg.shareMaxRecords = n }}
+}
+
+// ShareMaxRecordsStrict opts into strict record-count limiting for share
+// fetch requests. By default, the broker may return more records than
+// [ShareMaxRecords] to avoid splitting record batches. With this option
+// the broker returns at most [ShareMaxRecords] records per fetch,
+// splitting batches if necessary.
+//
+// As a secondary effect, this option also flips the [MaxConcurrentFetches]
+// default from unbounded to 0 (one fetch per poll). Setting
+// [MaxConcurrentFetches] to a positive value re-enables pre-fetching;
+// note that the per-fetch limit still holds but in-flight concurrent
+// fetches can cumulatively return more.
+//
+// This option only applies when using [ShareGroup].
+func ShareMaxRecordsStrict() GroupOpt {
+	return groupOpt{func(cfg *cfg) { cfg.shareMaxRecordsStrict = true }}
+}
+
+// ShareAckCallback sets a callback invoked with the results of share-group
+// acknowledgements. The broker reports per-partition outcomes for every
+// ack the client sends.
+//
+// Without a callback, ack errors are invisible: retryable errors are
+// retried internally and non-retryable errors are dropped. The callback
+// lets you observe all ack outcomes. The client has already handled
+// retries where possible, so errors surfaced here are mostly
+// informational.
+//
+// This option only applies when using [ShareGroup].
+func ShareAckCallback(fn func(*Client, ShareAckResults)) GroupOpt {
+	return groupOpt{func(cfg *cfg) { cfg.shareAckCallback = fn }}
+}
+
 // Balancers sets the group balancers to use for dividing topic partitions
 // among group members, overriding the current default [cooperative-sticky].
 // This option is equivalent to Kafka's partition.assignment.strategies option.
@@ -1440,8 +2082,30 @@ func ConsumerGroup(group string) GroupOpt {
 // Note that if you opt into cooperative-sticky rebalancing, cooperative group
 // balancing is incompatible with eager (classical) rebalancing and requires a
 // careful rollout strategy (see KIP-429).
+//
+// If you use both cooperative and eager balancers, the group runs
+// cooperatively only if all members support cooperative balancing: an
+// eager-only member joining downgrades the whole group to eager. On
+// downgrade, the client revokes all partitions and re-consumes from
+// committed offsets, which can result in duplicates. It is not recommended
+// to downgrade once a group is cooperative.
+//
+// The range and sticky balancers can additionally take racks into account;
+// see [BalanceRacks].
 func Balancers(balancers ...GroupBalancer) GroupOpt {
 	return groupOpt{func(cfg *cfg) { cfg.balancers = balancers }}
+}
+
+// ServerSideBalancer opts into KIP-848 "next-gen" consumer groups, where the
+// broker's group coordinator assigns partitions rather than the client. This
+// requires Kafka 4.0+ and either [RangeBalancer] or [StickyBalancer] as your
+// balancer; otherwise, the client uses the classic client-driven protocol.
+//
+// It is recommended to use this only if you are on Kafka 4.3+. Before that,
+// it is possible to receive a STALE_MEMBER_EPOCH error during an offset commit
+// during standard client behavior that the client cannot handle itself.
+func ServerSideBalancer() GroupOpt {
+	return groupOpt{func(cfg *cfg) { cfg.serverSideBalancer = true }}
 }
 
 // SessionTimeout sets how long a member in the group can go between
@@ -1449,12 +2113,12 @@ func Balancers(balancers ...GroupBalancer) GroupOpt {
 // in this timeout, the broker will remove the member from the group and
 // initiate a rebalance.
 //
-// If you are using a GroupTransactSession for EOS, wish to lower this, and are
+// If you are using a [GroupTransactSession] for EOS, wish to lower this, and are
 // talking to a Kafka cluster pre 2.5, consider lowering the
 // TransactionTimeout. If you do not, you risk a transaction finishing after a
-// group has rebalanced, which could lead to duplicate processing. If you are
-// talking to a Kafka 2.5+ cluster, you can safely use the
-// RequireStableFetchOffsets group option and prevent any problems.
+// group has rebalanced, which could lead to duplicate processing. On a Kafka
+// 2.5+ cluster there is no problem: the client always requires stable fetch
+// offsets (KIP-447).
 //
 // This option corresponds to Kafka's session.timeout.ms setting and must be
 // within the broker's group.min.session.timeout.ms and
@@ -1489,29 +2153,21 @@ func HeartbeatInterval(interval time.Duration) GroupOpt {
 	return groupOpt{func(cfg *cfg) { cfg.heartbeatInterval = interval }}
 }
 
-// RequireStableFetchOffsets sets the group consumer to require "stable" fetch
-// offsets before consuming from the group. Proposed in KIP-447 and introduced
-// in Kafka 2.5, stable offsets are important when consuming from partitions
-// that a transactional producer could be committing to.
+// RequireStableFetchOffsets previously set the group consumer to require
+// "stable" fetch offsets before consuming from the group.
 //
-// With this option, Kafka will block group consumers from fetching offsets for
-// partitions that are in an active transaction. This option is **strongly**
-// recommended to help prevent duplication problems. See this repo's KIP-447
-// doc to learn more.
-//
-// Because this can block consumption, it is strongly recommended to set
-// transactional timeouts to a small value (10s) rather than the default 60s.
-// Lowering the transactional timeout will reduce the chance that consumers are
-// entirely blocked.
+// Deprecated: RequireStable is now permanently enabled for all group
+// consumers. This function is a no-op.
 func RequireStableFetchOffsets() GroupOpt {
-	return groupOpt{func(cfg *cfg) { cfg.requireStable = true }}
+	return groupOpt{func(*cfg) {}}
 }
 
 // BlockRebalanceOnPoll switches the client to block rebalances whenever you
-// poll until you explicitly call AllowRebalance. This option also ensures that
-// any OnPartitions{Assigned,Revoked,Lost} callbacks are only called when you
-// allow rebalances; they cannot be called if you have polled and are
-// processing records.
+// receive a non-empty result from polling until you explicitly call
+// AllowRebalance. This option also ensures that any
+// OnPartitions{Assigned,Revoked,Lost} callbacks are only called when you allow
+// rebalances; they cannot be called if you have polled and are processing
+// records.
 //
 // By default, a consumer group is managed completely independently of
 // consuming. A rebalance may occur at any moment. If you poll records, and
@@ -1531,22 +2187,21 @@ func RequireStableFetchOffsets() GroupOpt {
 //
 // If you use this option, you should ensure that you always process records
 // quickly, and that your OnPartitions{Assigned,Revoked,Lost} callbacks are
-// fast. It is recommended you also use PollRecords rather than PollFetches so
-// that you can bound how many records you process at once. You must always
-// AllowRebalances when you are done processing the records you received. Only
-// rebalances that lose partitions are blocked; rebalances that are strictly
-// net additions or non-modifications do not block (the On callbacks are always
-// blocked so that you can ensure their serialization).
+// fast. If your record processing may be slow, it is recommended you also use
+// PollRecords rather than PollFetches so that you can bound how many records
+// you process at once. You must always AllowRebalances when you are done
+// processing the records you received.
 //
-// This function can largely replace any commit logic you may want to do in
-// OnPartitionsRevoked.
+// Polls and rebalance callbacks gate each other so that you cannot commit
+// offsets across a rebalance: polls block while a callback is running, and
+// callbacks wait for in-flight polls to release via AllowRebalance before
+// running. The assign phase is gated only when you registered
+// [OnPartitionsAssigned]; otherwise it runs concurrent with poll because
+// adding partitions cannot cause a wrong-ownership commit.
 //
-// Lastly, note that this actually blocks any rebalance from calling
-// OnPartitions{Assigned,Revoked,Lost}. If you are using a cooperative
-// rebalancer such as CooperativeSticky, a rebalance can begin right before you
-// poll, and you will still receive records because no partitions are lost yet.
-// The in-progress rebalance only blocks if you are assigned new partitions or
-// if any of your partitions are revoked.
+// You can use [OnPartitionsCallbackBlocked] as a signal that a rebalance WANTS
+// to happen, but you are currently blocking it, and that you need to either
+// finish processing or abort processing to allow the rebalance to continue.
 func BlockRebalanceOnPoll() GroupOpt {
 	return groupOpt{func(cfg *cfg) { cfg.blockRebalanceOnPoll = true }}
 }
@@ -1557,15 +2212,15 @@ func BlockRebalanceOnPoll() GroupOpt {
 //
 // This function should not exceed the rebalance interval. It is possible
 // for the group, immediately after finishing a balance, to re-enter a new balancing
-// session. This function is passed a context that is canceled if the current group
-// session finishes (i.e., after revoking).
+// session. This function is passed a context that is canceled when the current
+// group session begins revoking.
 //
 // If you are resetting the position of the offset, you may want to clear any existing
 // "epoch" with WithEpoch(-1). If the epoch is non-negative, the client performs
 // data loss detection, which may result in errors and unexpected behavior.
 //
-// This function is called after OnPartitionsAssigned and may be called before
-// or after OnPartitionsRevoked.
+// This function is called after OnPartitionsAssigned and before
+// OnPartitionsRevoked.
 func AdjustFetchOffsetsFn(adjustOffsetsBeforeAssign func(context.Context, map[string]map[int32]Offset) (map[string]map[int32]Offset, error)) GroupOpt {
 	return groupOpt{func(cfg *cfg) { cfg.adjustOffsetsBeforeAssign = adjustOffsetsBeforeAssign }}
 }
@@ -1586,8 +2241,15 @@ func AdjustFetchOffsetsFn(adjustOffsetsBeforeAssign func(context.Context, map[st
 // This function can be called at any time you are polling or processing
 // records. If you want to ensure this function is called serially with
 // processing, consider the BlockRebalanceOnPoll option.
+//
+// Do not call Close or LeaveGroup synchronously from within this callback
+// (nor from OnPartitionsRevoked or OnPartitionsLost): leaving the group
+// waits for the group management loop to finish, and the loop is waiting
+// for your callback to return - a permanent deadlock. To leave from within
+// a callback, use LeaveGroupContext with a nil context (it triggers the
+// leave without waiting), or call LeaveGroup from a separate goroutine.
 func OnPartitionsAssigned(onAssigned func(context.Context, *Client, map[string][]int32)) GroupOpt {
-	return groupOpt{func(cfg *cfg) { cfg.onAssigned, cfg.setAssigned = onAssigned, true }}
+	return groupOpt{func(cfg *cfg) { cfg.onAssigned = onAssigned }}
 }
 
 // OnPartitionsRevoked sets the function to be called once this group member
@@ -1612,12 +2274,17 @@ func OnPartitionsAssigned(onAssigned func(context.Context, *Client, map[string][
 //
 // This function can be called at any time you are polling or processing
 // records. If you want to ensure this function is called serially with
-// processing, consider the BlockRebalanceOnPoll option.
+// processing, consider the BlockRebalanceOnPoll option. It is guaranteed
+// that once the callback has completed any subsequent polls will not return
+// records for the revoked partitions.
 //
 // This function is called if a "fatal" group error is encountered and you have
 // not set [OnPartitionsLost]. See OnPartitionsLost for more details.
+//
+// Do not call Close or LeaveGroup synchronously from within this callback;
+// see the warning on [OnPartitionsAssigned].
 func OnPartitionsRevoked(onRevoked func(context.Context, *Client, map[string][]int32)) GroupOpt {
-	return groupOpt{func(cfg *cfg) { cfg.onRevoked, cfg.setRevoked = onRevoked, true }}
+	return groupOpt{func(cfg *cfg) { cfg.onRevoked = onRevoked }}
 }
 
 // OnPartitionsLost sets the function to be called on "fatal" group errors,
@@ -1635,8 +2302,23 @@ func OnPartitionsRevoked(onRevoked func(context.Context, *Client, map[string][]i
 // This function can be called at any time you are polling or processing
 // records. If you want to ensure this function is called serially with
 // processing, consider the BlockRebalanceOnPoll option.
+//
+// Do not call Close or LeaveGroup synchronously from within this callback;
+// see the warning on [OnPartitionsAssigned].
 func OnPartitionsLost(onLost func(context.Context, *Client, map[string][]int32)) GroupOpt {
-	return groupOpt{func(cfg *cfg) { cfg.onLost, cfg.setLost = onLost, true }}
+	return groupOpt{func(cfg *cfg) { cfg.onLost = onLost }}
+}
+
+// OnPartitionsCallbackBlocked sets a function to be called just before any
+// [OnPartitionsAssigned], [OnPartitionsRevoked], or [OnPartitionsLost]
+// callbacks are blocked from [BlockRebalanceOnPoll]. You can use this as a
+// signal in your processing function to hurry up and unblock rebalancing
+// before your group member is kicked from the group at the session timeout.
+//
+// Since this is meant to be a signal to blocking operations, and to ensure
+// nothing can block this signal, this callback is called in a goroutine.
+func OnPartitionsCallbackBlocked(fn func(context.Context, *Client)) GroupOpt {
+	return groupOpt{func(cfg *cfg) { cfg.onBlocked = fn }}
 }
 
 // OnOffsetsFetched sets a function to be called after offsets have been
@@ -1646,11 +2328,11 @@ func OnPartitionsLost(onLost func(context.Context, *Client, map[string][]int32))
 //
 // This function should not exceed the rebalance interval. It is possible for
 // the group, immediately after finishing a balance, to re-enter a new
-// balancing session. This function is passed a context that is canceled if the
-// current group session finishes (i.e., after revoking).
+// balancing session. This function is passed a context that is canceled when the
+// current group session begins revoking.
 //
-// This function is called after OnPartitionsAssigned and may be called before
-// or after OnPartitionsRevoked.
+// This function is called after OnPartitionsAssigned and before
+// OnPartitionsRevoked.
 func OnOffsetsFetched(onFetched func(context.Context, *Client, *kmsg.OffsetFetchResponse) error) GroupOpt {
 	return groupOpt{func(cfg *cfg) { cfg.onFetched = onFetched }}
 }
@@ -1724,7 +2406,14 @@ func AutoCommitMarks() GroupOpt {
 // when closing. This allows for the client to restart with the same instance
 // ID and rejoin the group to avoid a rebalance. It is strongly recommended to
 // increase the session timeout enough to allow time for the restart (remember
-// that the default session timeout is 10s).
+// that the default session timeout is 45s).
+//
+// In a classic group with a cooperative balancer, if the client revoked
+// partitions in a rebalance and closes before rejoining, the client sends a
+// leave group request and logs a warning. The leave makes the group rebalance
+// and assign the revoked partitions. If the client did not leave, a restart
+// with the same instance ID would get its old assignment back, not rebalance,
+// and the revoked partitions would stay unassigned until the next rebalance.
 //
 // To actually leave the group, you must use an external admin command that
 // issues a leave group request on behalf of this instance ID (see kcl), or you
@@ -1750,9 +2439,5 @@ func GroupProtocol(protocol string) GroupOpt {
 // AutoCommitCallback sets the callback to use if autocommitting is enabled.
 // This overrides the default callback that logs errors and continues.
 func AutoCommitCallback(fn func(*Client, *kmsg.OffsetCommitRequest, *kmsg.OffsetCommitResponse, error)) GroupOpt {
-	return groupOpt{func(cfg *cfg) {
-		if fn != nil {
-			cfg.commitCallback, cfg.setCommitCallback = fn, true
-		}
-	}}
+	return groupOpt{func(cfg *cfg) { cfg.commitCallback = fn }}
 }
