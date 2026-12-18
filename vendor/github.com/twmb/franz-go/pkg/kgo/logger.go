@@ -1,6 +1,7 @@
 package kgo
 
 import (
+	"bytes"
 	"fmt"
 	"io"
 	"strings"
@@ -73,28 +74,29 @@ type basicLogger struct {
 
 func (b *basicLogger) Level() LogLevel { return b.level }
 func (b *basicLogger) Log(level LogLevel, msg string, keyvals ...any) {
-	buf := sliceWriters.Get().(*sliceWriter)
-	defer sliceWriters.Put(buf)
+	buf := byteBuffers.Get().(*bytes.Buffer)
+	defer byteBuffers.Put(buf)
 
-	buf.inner = buf.inner[:0]
+	buf.Reset()
 	if b.pfxFn != nil {
-		buf.inner = append(buf.inner, b.pfxFn()...)
+		buf.WriteString(b.pfxFn())
 	}
-	buf.inner = append(buf.inner, '[')
-	buf.inner = append(buf.inner, level.String()...)
-	buf.inner = append(buf.inner, "] "...)
-	buf.inner = append(buf.inner, msg...)
+	buf.WriteByte('[')
+	buf.WriteString(level.String())
+	buf.WriteString("] ")
+	buf.WriteString(msg)
 
 	if len(keyvals) > 0 {
-		buf.inner = append(buf.inner, "; "...)
+		buf.WriteString("; ")
 		format := strings.Repeat("%v: %v, ", len(keyvals)/2)
-		format = format[:len(format)-2] // trim trailing comma and space
+		if len(format) > 1 {
+			format = format[:len(format)-2] // trim trailing comma and space
+		}
 		fmt.Fprintf(buf, format, keyvals...)
 	}
 
-	buf.inner = append(buf.inner, '\n')
-
-	b.dst.Write(buf.inner)
+	buf.WriteByte('\n')
+	b.dst.Write(buf.Bytes())
 }
 
 // nopLogger, the default logger, drops everything.
@@ -122,3 +124,15 @@ func (w *wrappedLogger) Log(level LogLevel, msg string, keyvals ...any) {
 	}
 	w.inner.Log(level, msg, keyvals...)
 }
+
+// The following is a small helper you can copy into your own code to bridge a
+// kgo.Logger to packages that accept an anonymous logger function of the form
+// func(int8, string, ...any) - notably the sister 'sr' and 'kfake' packages,
+// which are initialized with a 'LogFn' option. It is intentionally not
+// exported (it would force a dependency edge); copy it where you need it:
+//
+// func loggerFn(l kgo.Logger) func(int8, string, ...any) {
+// 	return func(lvl int8, msg string, keyvals ...any) {
+// 		l.Log(kgo.LogLevel(lvl), msg, keyvals...)
+// 	}
+// }

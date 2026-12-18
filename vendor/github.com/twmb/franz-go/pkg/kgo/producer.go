@@ -4,23 +4,34 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/twmb/franz-go/pkg/kerr"
+	"github.com/twmb/franz-go/pkg/kgo/internal/xsync"
 	"github.com/twmb/franz-go/pkg/kmsg"
 )
 
 type producer struct {
-	bufferedRecords atomicI64
-	bufferedBytes   atomicI64
-	inflight        atomicI64 // high 16: # waiters, low 48: # inflight
+	// mu and c are used for flush and drain notifications; mu is used for
+	// a few other tight locks.
+	mu xsync.Mutex
+	c  *sync.Cond
+
+	bufferedRecords int64
+	bufferedBytes   int64
+
+	// mergeOff is set if a merged batch ever exceeds its limit, which
+	// means the merge bound is wrong for some codec; see mergeSpan.
+	mergeOff atomic.Bool
 
 	cl *Client
 
-	topicsMu sync.Mutex // locked to prevent concurrent updates; reads are always atomic
+	topicsMu xsync.Mutex // locked to prevent concurrent updates; reads are always atomic
 	topics   *topicsPartitions
 
 	// Hooks exist behind a pointer because likely they are not used.
@@ -31,52 +42,84 @@ type producer struct {
 		unbuffered  []HookProduceRecordUnbuffered
 	}
 
-	hasHookBatchWritten bool
-
 	// unknownTopics buffers all records for topics that are not loaded.
 	// The map is to a pointer to a slice for reasons documented in
 	// waitUnknownTopic.
-	unknownTopicsMu sync.Mutex
+	//
+	// storePartitionsUpdate keeps unknownTopicsMu locked while it buffers
+	// a new topic's records and then stores the topic's partitions. A
+	// reader of topics that must not miss those partitions locks
+	// unknownTopicsMu first.
+	unknownTopicsMu xsync.Mutex
 	unknownTopics   map[string]*unknownTopicProduces
 
 	id           atomic.Value
-	producingTxn atomicBool
+	producingTxn atomic.Bool
+
+	// recreatedInTxn holds topics the current transaction produced to
+	// before they were deleted and recreated. The transaction cannot
+	// commit; see EndTransaction. BeginTransaction clears it.
+	recreatedInTxnMu xsync.Mutex
+	recreatedInTxn   map[string]struct{}
 
 	// We must have a producer field for flushing; we cannot just have a
 	// field on recBufs that is toggled on flush. If we did, then a new
 	// recBuf could be created and records sent to while we are flushing.
-	flushing atomicI32 // >0 if flushing, can Flush many times concurrently
-	blocked  atomicI32 // >0 if over max recs or bytes
+	flushing     atomic.Int32 // >0 if flushing, can Flush many times concurrently
+	blocked      atomic.Int32 // >0 if over max recs or bytes
+	blockedBytes int64
 
-	aborting atomicI32 // >0 if aborting, can abort many times concurrently
+	aborting atomic.Int32 // >0 if aborting, can abort many times concurrently
 
-	idMu       sync.Mutex
-	idVersion  int16
-	waitBuffer chan struct{}
+	idMu      xsync.Mutex
+	idVersion int16
 
-	// mu and c are used for flush and drain notifications; mu is used for
-	// a few other tight locks.
-	mu sync.Mutex
-	c  *sync.Cond
+	batchPromises ring[batchPromise] // we never call die() on it
 
-	batchPromises ringBatchPromise
-	promisesMu    sync.Mutex
+	// onBatchPromiseBroadcast, if non-nil, is invoked from finishPromises
+	// immediately before the per-batch p.c.Broadcast() fires, with moreQueued
+	// reporting whether further promise elements are still queued in the ring
+	// (i.e. the broadcast is firing mid-drain rather than at ring exit). It
+	// exists purely so tests can observe the broadcast deterministically at
+	// its source instead of racing a woken goroutine; it is always nil in
+	// production.
+	onBatchPromiseBroadcast func(moreQueued bool)
 
-	txnMu sync.Mutex
+	txnMu xsync.Mutex
 	inTxn bool
-
-	// If using EndBeginTxnUnsafe, and any partitions are actually produced
-	// to, we issue an AddPartitionsToTxn at the end to re-add them to a
-	// new transaction. We have to due to logic races: the broker may not
-	// have handled the produce requests yet, and we want to ensure a new
-	// transaction is started.
+	// endUnconfirmed is what an EndTxn sent, while we do not know whether
+	// that EndTxn happened: ctx ended or the client closed before an answer
+	// with an outcome, or the broker answered UNKNOWN_SERVER_ERROR.
+	// EndTransaction restores the transaction state it consumed, and a later
+	// EndTransaction with the same TransactionEndTry resends the same EndTxn.
 	//
-	// If the user stops producing, we want to ensure that our restarted
-	// transaction is actually ended. Thus, we set readded whenever we have
-	// partitions we actually restart. We issue EndTxn and reset readded in
-	// EndAndBegin; if nothing more was produced to, we ensure we finish
-	// the started txn.
-	readded bool
+	// producerID loads the producer ID, then endUnconfirmed, and does not
+	// reload the producer ID while endUnconfirmed is set. EndTransaction
+	// sets endUnconfirmed before EndTransaction fails the producer ID for
+	// reload, and before EndTransaction sends EndTxn(abort) at a producer
+	// ID that needs recovery. EndTransaction clears endUnconfirmed only
+	// after EndTransaction replaces the producer ID, or once the
+	// coordinator has no open transaction for the producer ID, so a
+	// producerID call running at the same time does not reload the
+	// producer ID while the coordinator may still have our transaction
+	// open.
+	endUnconfirmed atomic.Pointer[sentEndTxn]
+	tx890p2        atomic.Bool
+
+	// producedInTxn is set when a record is buffered within the current
+	// transaction and reset by BeginTransaction. EndTransaction consults
+	// it under KIP-890 part 2, where produce requests implicitly add
+	// partitions broker-side before the data append: a transaction whose
+	// every produce FAILED still needs an EndTxn abort even though no
+	// partition was marked addedToTxn client-side (marking happens only
+	// on produce success).
+	producedInTxn atomic.Bool
+
+	// addingToTxn counts built AddPartitionsToTxn requests that have not
+	// finished. Flush waits for it: a metadata load error can fail the
+	// batches of an add that is still retrying. We increment under the
+	// batch's recBuf.mu and decrement under mu.
+	addingToTxn atomic.Int32
 }
 
 // BufferedProduceRecords returns the number of records currently buffered for
@@ -86,14 +129,93 @@ type producer struct {
 // flushing records produced by your client (which can help determine network /
 // cluster health).
 func (cl *Client) BufferedProduceRecords() int64 {
-	return cl.producer.bufferedRecords.Load()
+	cl.producer.mu.Lock()
+	defer cl.producer.mu.Unlock()
+	return cl.producer.bufferedRecords + int64(cl.producer.blocked.Load())
 }
 
 // BufferedProduceBytes returns the number of bytes currently buffered for
 // producing within the client. This is the sum of all keys, values, and header
 // keys/values. See the related [BufferedProduceRecords] for more information.
 func (cl *Client) BufferedProduceBytes() int64 {
-	return cl.producer.bufferedBytes.Load()
+	cl.producer.mu.Lock()
+	defer cl.producer.mu.Unlock()
+	return cl.producer.bufferedBytes + cl.producer.blockedBytes
+}
+
+// EnsureProduceConnectionIsOpen attempts to open a produce connection to all
+// specified brokers, or all brokers if `brokers` is empty or contains -1.
+// Broker IDs less than -1 are ignored.
+//
+// This can be used in an attempt to reduce the latency when producing if your
+// application produces infrequently: you can force open a produce connection a
+// bit earlier than you intend to produce, rather than at the moment you
+// produce. In rare circumstances, it is possible that a connection that was
+// ensured to be open may close before you produce.
+//
+// This returns an errors.Join'd error that merges a message for all brokers
+// that failed to be opened as well as why.
+func (cl *Client) EnsureProduceConnectionIsOpen(ctx context.Context, brokers ...int32) error {
+	var (
+		keep = brokers[:0]
+		all  bool
+		wg   sync.WaitGroup
+		mu   xsync.Mutex
+		errs []error
+	)
+	for _, b := range brokers {
+		switch {
+		case b < -1:
+		case b == -1:
+			all = true
+		case b > -1:
+			keep = append(keep, b)
+		}
+	}
+	var toOpen []*broker
+	if all || len(brokers) == 0 {
+		cl.brokersMu.RLock()
+		toOpen = cl.brokers
+		if len(toOpen) == 0 {
+			cl.brokersMu.RUnlock()
+			if err := cl.fetchBrokerMetadata(ctx); err != nil {
+				return err
+			}
+			cl.brokersMu.RLock()
+			toOpen = cl.brokers
+		}
+		cl.brokersMu.RUnlock()
+	} else {
+		for _, b := range keep {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+
+				br, err := cl.brokerOrErr(ctx, b, errUnknownBroker)
+
+				mu.Lock()
+				defer mu.Unlock()
+				if err != nil {
+					errs = append(errs, fmt.Errorf("%d: %w", b, err))
+					return
+				}
+				toOpen = append(toOpen, br)
+			}()
+		}
+		wg.Wait()
+	}
+
+	waits := make([]*respWaiter, len(toOpen))
+	for i, br := range toOpen {
+		waits[i] = br.issue(ctx, &forceOpenReq{new(kmsg.ProduceRequest)})
+	}
+	for i, w := range waits {
+		if _, err := w.wait(); err != nil {
+			errs = append(errs, fmt.Errorf("%d: %w", toOpen[i].meta.NodeID, err))
+		}
+	}
+
+	return errors.Join(errs...)
 }
 
 type unknownTopicProduces struct {
@@ -106,7 +228,6 @@ func (p *producer) init(cl *Client) {
 	p.cl = cl
 	p.topics = newTopicsPartitions()
 	p.unknownTopics = make(map[string]*unknownTopicProduces)
-	p.waitBuffer = make(chan struct{}, math.MaxInt32)
 	p.idVersion = -1
 	p.id.Store(&producerID{
 		id:    -1,
@@ -114,6 +235,7 @@ func (p *producer) init(cl *Client) {
 		err:   errReloadProducerID,
 	})
 	p.c = sync.NewCond(&p.mu)
+	p.batchPromises.initMaxLen(max(int(cl.cfg.maxBufferedRecords), 8192))
 
 	inithooks := func() {
 		if p.hooks == nil {
@@ -138,9 +260,6 @@ func (p *producer) init(cl *Client) {
 			inithooks()
 			p.hooks.unbuffered = append(p.hooks.unbuffered, h)
 		}
-		if _, ok := h.(HookProduceBatchWritten); ok {
-			p.hasHookBatchWritten = true
-		}
 	})
 }
 
@@ -148,6 +267,20 @@ func (p *producer) purgeTopics(topics []string) {
 	p.topicsMu.Lock()
 	defer p.topicsMu.Unlock()
 
+	// We sweep unknown-topic waiters and store the cleaned topics map
+	// while unknownTopicsMu is held. The store must not happen after the
+	// mu is released: partitionsForTopicProduce re-checks the topic's
+	// presence in p.topics under this mu before (re)creating an
+	// unknown-topic waiter, so holding the mu across both steps means a
+	// concurrent produce either sees the topic still present - and its
+	// just-added waiter is then swept by us - or sees it gone and
+	// re-registers the topic properly. If we instead released the mu
+	// between the sweep and the store (old behavior), a produce could
+	// land in that window: it saw the topic in p.topics, re-created a
+	// waiter, and we then removed the topic from the map - orphaning the
+	// waiter, which no metadata update would ever notify (the request set
+	// is built from p.topics), silently hanging the record forever. This
+	// mirrors storePartitionsUpdate's store-before-unlock requirement.
 	p.unknownTopicsMu.Lock()
 	for _, topic := range topics {
 		if unknown, exists := p.unknownTopics[topic]; exists {
@@ -159,47 +292,62 @@ func (p *producer) purgeTopics(topics []string) {
 			})
 		}
 	}
-	p.unknownTopicsMu.Unlock()
-
 	toStore := p.topics.clone()
-	defer p.topics.storeData(toStore)
-
+	var purged []*topicPartitionsData
 	for _, topic := range topics {
 		d := toStore.loadTopic(topic)
 		if d == nil {
 			continue
 		}
 		delete(toStore, topic)
+		purged = append(purged, d)
+	}
+	p.topics.storeData(toStore)
+	p.unknownTopicsMu.Unlock()
+
+	for _, d := range purged {
 		for _, p := range d.partitions {
-			r := p.records
-
-			// First we set purged, so that anything in the process
-			// of being buffered will immediately fail when it goes
-			// to buffer.
-			r.mu.Lock()
-			r.purged = true
-			r.mu.Unlock()
-
-			// Now we remove from the sink. When we do, the recBuf
-			// is effectively abandonded. Any active produces may
-			// finish before we fail the records; if they finish
-			// after they will no longer belong in the batch, but
-			// they may have been produced. This is the duplicate
-			// risk a user runs when purging.
-			r.sink.removeRecBuf(r)
-
-			// Once abandonded, we now need to fail anything that
-			// was buffered.
-			go func() {
-				r.mu.Lock()
-				defer r.mu.Unlock()
-				r.failAllRecords(errPurged)
-			}()
+			p.records.abandon(errPurged)
 		}
 	}
 }
 
 func (p *producer) isAborting() bool { return p.aborting.Load() > 0 }
+
+// noteRecreatedInTxn records that the current transaction produced to a
+// topic that was then recreated. A partition counts if it was added to the
+// transaction or has a request in flight: the buffer is abandoned, so the
+// response can no longer mark it added.
+func (p *producer) noteRecreatedInTxn(topic string, partitions []*topicPartition) {
+	for _, tp := range partitions {
+		recBuf := tp.records
+		recBuf.mu.Lock()
+		inflight := recBuf.inflight > 0
+		recBuf.mu.Unlock()
+		if !inflight && !recBuf.addedToTxn.Load() {
+			continue
+		}
+		p.recreatedInTxnMu.Lock()
+		if p.recreatedInTxn == nil {
+			p.recreatedInTxn = make(map[string]struct{})
+		}
+		p.recreatedInTxn[topic] = struct{}{}
+		p.recreatedInTxnMu.Unlock()
+		return
+	}
+}
+
+func (p *producer) topicsRecreatedInTxn() []string {
+	p.recreatedInTxnMu.Lock()
+	defer p.recreatedInTxnMu.Unlock()
+	return slices.Sorted(maps.Keys(p.recreatedInTxn))
+}
+
+func (p *producer) clearRecreatedInTxn() {
+	p.recreatedInTxnMu.Lock()
+	p.recreatedInTxn = nil
+	p.recreatedInTxnMu.Unlock()
+}
 
 func noPromise(*Record, error) {}
 
@@ -230,18 +378,23 @@ func (rs ProduceResults) FirstErr() error {
 	return nil
 }
 
-// First the first record and error in the produce results.
+// First returns the first record and error in the produce results.
 //
 // This function is useful if you only passed one record to ProduceSync.
 func (rs ProduceResults) First() (*Record, error) {
 	return rs[0].Record, rs[0].Err
 }
 
-// ProduceSync is a synchronous produce. See the Produce documentation for an
+// ProduceSync is a synchronous produce. See the [Produce] documentation for an
 // in depth description of how producing works.
 //
-// This function produces all records in one range loop and waits for them all
-// to be produced before returning.
+// This function produces all records and waits for them all to be produced
+// before returning. If the client has a non-zero linger configured, after all
+// records are enqueued, this function stops lingering and triggers an immediate
+// drain on all partitions that records were produced to. This avoids
+// unnecessarily waiting for linger timers when the caller is synchronously
+// waiting for results. Partitions that are lingering due to concurrent
+// [Produce] calls are not affected.
 func (cl *Client) ProduceSync(ctx context.Context, rs ...*Record) ProduceResults {
 	var (
 		wg      sync.WaitGroup
@@ -253,9 +406,76 @@ func (cl *Client) ProduceSync(ctx context.Context, rs ...*Record) ProduceResults
 	)
 
 	wg.Add(len(rs))
-	for _, r := range rs {
-		cl.Produce(ctx, r, promise)
+
+	// After each Produce call for a known topic, the record's Partition
+	// field is already set (see bufferRecord), allowing us to collect
+	// which recBufs to unlinger without a second pass over the records.
+	// We use a [16] base array to avoid heap allocation in the common
+	// case, and linear dedup since the number of unique partitions is
+	// typically small.
+	//
+	// We load partition data BEFORE calling Produce to avoid a data
+	// race on r.Partition. If partitions exist before Produce,
+	// partitionsForTopicProduce will also see them (partition counts
+	// are monotonically increasing) and will partition the record
+	// synchronously in bufferRecord, making r.Partition safe to read
+	// after Produce returns. If pd is nil, we never read r.Partition,
+	// avoiding a race with the metadata goroutine which partitions
+	// unknownTopics records asynchronously.
+	var (
+		buf      [16]*recBuf
+		unlinger = buf[:0]
+		topics   topicsPartitionsData
+
+		lastTopic string
+		lastPD    *topicPartitionsData
+	)
+	if cl.cfg.linger > 0 {
+		topics = cl.producer.topics.load()
 	}
+
+	for _, r := range rs {
+		var pd *topicPartitionsData
+		if topics != nil {
+			if r.Topic == "" || cl.cfg.defaultProduceTopicAlways {
+				r.Topic = cl.cfg.defaultProduceTopic
+			}
+			if r.Topic == lastTopic {
+				pd = lastPD
+			} else if parts, ok := topics[r.Topic]; ok {
+				if v := parts.load(); len(v.partitions) > 0 {
+					pd = v
+				}
+				lastTopic = r.Topic
+				lastPD = pd
+			}
+		}
+
+		cl.Produce(ctx, r, promise)
+
+		if pd == nil {
+			continue
+		}
+		if r.Partition < 0 || int(r.Partition) >= len(pd.partitions) {
+			continue
+		}
+		rb := pd.partitions[r.Partition].records
+		var seen bool
+		for _, have := range unlinger {
+			if have == rb {
+				seen = true
+				break
+			}
+		}
+		if !seen {
+			unlinger = append(unlinger, rb)
+		}
+	}
+
+	for _, rb := range unlinger {
+		rb.unlingerAndManuallyDrain()
+	}
+
 	wg.Wait()
 
 	return results
@@ -273,7 +493,7 @@ func (cl *Client) ProduceSync(ctx context.Context, rs ...*Record) ProduceResults
 // This is similar to using ProduceResult's FirstErr function.
 type FirstErrPromise struct {
 	wg   sync.WaitGroup
-	once atomicBool
+	once atomic.Bool
 	err  error
 	cl   *Client
 }
@@ -338,27 +558,42 @@ func (cl *Client) TryProduce(
 // Kafka replies. For a synchronous produce, see ProduceSync. Records are
 // produced in order per partition if the record is produced successfully.
 // Successfully produced records will have their attributes, offset, and
-// partition set before the promise is called. All promises are called serially
-// (and should be relatively fast). If a record's timestamp is unset, this
-// sets the timestamp to time.Now.
+// partition set before the promise is called. All promises are called
+// serially, so they should be relatively fast and must not block: a promise
+// that blocks on the client itself -- for example, a blocking Produce while
+// the client is at its max-buffered limits, or a Flush -- waits on progress
+// that only later promises can deliver and can deadlock the client. To
+// produce from within a promise, spawn a goroutine (as
+// AbortingFirstErrPromise does for aborting): a goroutine'd produce that
+// blocks simply waits for the promise worker to make space. A direct
+// TryProduce inside a promise is safe only while promise delivery is keeping
+// up; if the record fails before buffering while the client is saturated
+// with an extreme backlog of failing records, delivering that failure blocks
+// the promise worker on itself. If a record's timestamp is unset, this sets
+// the timestamp to time.Now.
 //
 // If the topic field is empty, the client will use the DefaultProduceTopic; if
 // that is also empty, the record is failed immediately. If the record is too
 // large to fit in a batch on its own in a produce request, the record will be
-// failed with immediately kerr.MessageTooLarge.
+// failed immediately with kerr.MessageTooLarge.
 //
-// If the client is configured to automatically flush the client currently has
+// If the client is configured to automatically flush and the client currently has
 // the configured maximum amount of records buffered, Produce will block. The
 // context can be used to cancel waiting while records flush to make space. In
-// contrast, if flushing is configured, the record will be failed immediately
-// with ErrMaxBuffered (this same behavior can be had with TryProduce).
+// contrast, if manual flushing is configured, the record will be failed
+// immediately with ErrMaxBuffered (this same behavior can be had with
+// TryProduce).
 //
 // Once a record is buffered into a batch, it can be canceled in three ways:
 // canceling the context, the record timing out, or hitting the maximum
 // retries. If any of these conditions are hit and it is currently safe to fail
 // records, all buffered records for the relevant partition are failed. Only
 // the first record's context in a batch is considered when determining whether
-// the batch should be canceled.
+// the batch should be canceled. A record is not safe to fail if the client
+// is idempotently producing and a request has been sent; in this case, the
+// client cannot know if the broker actually processed the request (if so, then
+// removing the records from the client will create errors the next time you
+// produce).
 //
 // If the client is transactional and a transaction has not been begun, the
 // promise is immediately called with an error corresponding to not being in a
@@ -386,9 +621,18 @@ func (cl *Client) produce(
 	if promise == nil {
 		promise = noPromise
 	}
-	if r.Topic == "" {
+	if r.Topic == "" || cl.cfg.defaultProduceTopicAlways {
 		r.Topic = cl.cfg.defaultProduceTopic
 	}
+	// We stamp the record before taking any lock: reading the clock can
+	// be slow on machines without vDSO, and the partition lock
+	// serializes every goroutine producing to a topic. We truncate to
+	// milliseconds to avoid some accumulated rounding error problems
+	// (see IBM/sarama#1455).
+	if r.Timestamp.IsZero() {
+		r.Timestamp = time.Now()
+	}
+	r.Timestamp = r.Timestamp.Truncate(time.Millisecond)
 
 	p := &cl.producer
 	if p.hooks != nil && len(p.hooks.buffered) > 0 {
@@ -397,57 +641,116 @@ func (cl *Client) produce(
 		}
 	}
 
-	var (
-		userSize     = r.userSize()
-		bufRecs      = p.bufferedRecords.Add(1)
-		bufBytes     = p.bufferedBytes.Add(userSize)
-		overMaxRecs  = bufRecs > cl.cfg.maxBufferedRecords
-		overMaxBytes bool
-	)
-	if cl.cfg.maxBufferedBytes > 0 {
-		if userSize > cl.cfg.maxBufferedBytes {
-			p.promiseRecord(promisedRec{ctx, promise, r}, kerr.MessageTooLarge)
-			return
-		}
-		overMaxBytes = bufBytes > cl.cfg.maxBufferedBytes
-	}
-
+	// We can now fail the rec after the buffered hook.
 	if r.Topic == "" {
-		p.promiseRecord(promisedRec{ctx, promise, r}, errNoTopic)
+		p.promiseRecordBeforeBuf(promisedRec{ctx, promise, r}, errNoTopic)
+		return
+	}
+	if len(r.Topic) > maxTopicLen {
+		p.promiseRecordBeforeBuf(promisedRec{ctx, promise, r}, fmt.Errorf("invalid long topic name of (len %d) greater than max allowed %d", len(r.Topic), maxTopicLen))
 		return
 	}
 	if cl.cfg.txnID != nil && !p.producingTxn.Load() {
-		p.promiseRecord(promisedRec{ctx, promise, r}, errNotInTransaction)
+		p.promiseRecordBeforeBuf(promisedRec{ctx, promise, r}, errNotInTransaction)
 		return
 	}
 
+	// A record larger than any request we write can never be sent, and
+	// a record past math.MaxInt32 bytes would wrap the int32 length we
+	// encode it with.
+	userSize := r.userSize()
+	if userSize > int64(cl.cfg.maxBrokerWriteBytes) || cl.cfg.maxBufferedBytes > 0 && userSize > cl.cfg.maxBufferedBytes {
+		p.promiseRecordBeforeBuf(
+			promisedRec{ctx, promise, r},
+			fmt.Errorf("%w (uncompressed_bytes=%d)", kerr.MessageTooLarge, userSize),
+		)
+		return
+	}
+
+	// We have to grab the produce lock to check if this record will exceed
+	// configured limits. We try to keep the logic tight since this is
+	// effectively a global lock around producing.
+	p.mu.Lock()
+	overMaxRecs := p.bufferedRecords >= cl.cfg.maxBufferedRecords
+	overMaxBytes := cl.cfg.maxBufferedBytes > 0 && p.bufferedBytes+userSize > cl.cfg.maxBufferedBytes
 	if overMaxRecs || overMaxBytes {
+		if !block || cl.cfg.manualFlushing {
+			p.mu.Unlock()
+			p.promiseRecordBeforeBuf(promisedRec{ctx, promise, r}, ErrMaxBuffered)
+			return
+		}
+
+		// Before we potentially unlinger, add that we are blocked to
+		// ensure we do NOT start a linger anymore. We THEN wakeup
+		// anything that is actively lingering. Note that blocked is
+		// also used when finishing promises to see if we need to be
+		// notified.
+		p.blocked.Add(1)
+		p.blockedBytes += userSize
+		p.mu.Unlock()
+
 		cl.cfg.logger.Log(LogLevelDebug, "blocking Produce because we are either over max buffered records or max buffered bytes",
 			"over_max_records", overMaxRecs,
 			"over_max_bytes", overMaxBytes,
 		)
-		// Before we potentially unlinger, add that we are blocked.
-		// Lingering always checks blocked, so we will not start a
-		// linger while we are blocked. We THEN wakeup anything that
-		// is actively lingering.
-		cl.producer.blocked.Add(1)
+
 		cl.unlingerDueToMaxRecsBuffered()
-		// If the client ctx cancels or the produce ctx cancels, we
-		// need to un-count our buffering of this record. We also need
-		// to drain a slot from the waitBuffer chan, which could be
-		// sent to right when we are erroring.
+
+		// We keep the lock when we exit. If we are flushing, we want
+		// this blocked record to be produced before we return from
+		// flushing. This blocked record will be accounted for in the
+		// bufferedRecords addition below, after being removed from
+		// blocked in the goroutine.
+		wait := make(chan struct{})
+		var quit bool
+		go func() {
+			defer close(wait)
+			p.mu.Lock()
+			for !quit && (p.bufferedRecords >= cl.cfg.maxBufferedRecords ||
+				(cl.cfg.maxBufferedBytes > 0 && p.bufferedBytes+userSize > cl.cfg.maxBufferedBytes)) {
+				p.c.Wait()
+			}
+			p.blocked.Add(-1)
+			p.blockedBytes -= userSize
+		}()
+
 		drainBuffered := func(err error) {
-			p.promiseRecord(promisedRec{ctx, promise, r}, err)
-			<-p.waitBuffer
-			cl.producer.blocked.Add(-1)
+			// The expected case here is that a context was
+			// canceled while we waiting for space, so we are
+			// exiting and need to kill the goro above.
+			//
+			// However, it is possible that the goro above has
+			// already exited AND the context was canceled, and
+			// `select` chose the context-canceled case.
+			//
+			// So, to avoid a deadlock, we need to wakeup the
+			// goro above in another goroutine.
+			go func() {
+				p.mu.Lock()
+				quit = true
+				p.mu.Unlock()
+				p.c.Broadcast()
+			}()
+			<-wait // we wait for the goroutine to exit, then unlock again (since the goroutine leaves the mutex locked)
+			p.mu.Unlock()
+			// The goroutine above decremented p.blocked, but this is the
+			// cancel path: the record is failed, not buffered, so there is
+			// no compensating bufferedRecords++ (the success path below
+			// has one, keeping the sum unchanged). The bufferedRecords +
+			// blocked sum that Flush waits on therefore just dropped, and
+			// the only broadcast on this path - the one that woke the
+			// goroutine above - fired BEFORE its decrement, so a Flush that
+			// re-checked its predicate in between observed the stale
+			// pre-decrement sum and went back to waiting. Broadcast now,
+			// after the decrement is visible, so a Flush whose sum reached
+			// zero is woken; without this it can hang forever.
+			p.c.Broadcast()
+			p.promiseRecordBeforeBuf(promisedRec{ctx, promise, r}, err)
 		}
-		if !block || cl.cfg.manualFlushing {
-			drainBuffered(ErrMaxBuffered)
-			return
-		}
+
 		select {
-		case <-p.waitBuffer:
-			cl.cfg.logger.Log(LogLevelDebug, "Produce block signaled, continuing to produce")
+		case <-wait:
+			cl.cfg.logger.Log(LogLevelDebug, "Produce block awoken, we now have space to produce, continuing to partition and produce")
 		case <-cl.ctx.Done():
 			drainBuffered(ErrClientClosed)
 			cl.cfg.logger.Log(LogLevelDebug, "client ctx canceled while blocked in Produce, returning")
@@ -458,8 +761,21 @@ func (cl *Client) produce(
 			return
 		}
 	}
+	p.bufferedRecords++
+	p.bufferedBytes += userSize
+	p.mu.Unlock()
 
-	cl.partitionRecord(promisedRec{ctx, promise, r})
+	// Set at buffer time, before any produce reaches the broker, so this can
+	// over-set: a record counted here may still be failed locally (client
+	// close, unknown-topic timeout) before it is ever sent. The only
+	// consequence is an unnecessary EndTxn abort, which is always legal under
+	// KIP-890p2 -- an empty abort succeeds, bumps the epoch, and has nothing to
+	// commit. See the producedInTxn field doc and EndTransaction.
+	if cl.cfg.txnID != nil && !p.producedInTxn.Load() {
+		p.producedInTxn.Store(true)
+	}
+
+	cl.loadPartsAndPartition(promisedRec{ctx, promise, r})
 }
 
 type batchPromise struct {
@@ -467,13 +783,23 @@ type batchPromise struct {
 	pid        int64
 	epoch      int16
 	attrs      RecordAttrs
-	partition  int32
+	beforeBuf  bool
 	recs       []promisedRec
 	err        error
 }
 
+// promiseBatch finishes a batch of records. This never parks on the ring's
+// maxLen: every caller either carries records already admitted under the
+// max-buffered accounting (sink responses, fail/purge paths) or holds a
+// client lock (purgeTopics and failBufferedRecords under topicsMu and
+// unknownTopicsMu, storePartitionsUpdate under unknownTopicsMu, recBuf
+// failure paths under recBuf.mu). A parked lock-holder can deadlock: the
+// promise worker is the only goroutine that frees ring space, and a user
+// promise may re-enter the client (TryProduce) and need the very lock the
+// parked pusher holds, so the worker would wait on the lock while the lock
+// holder waits on the worker.
 func (p *producer) promiseBatch(b batchPromise) {
-	if first := p.batchPromises.push(b); first {
+	if first, _ := p.batchPromises.pushForce(b); first {
 		go p.finishPromises(b)
 	}
 }
@@ -482,33 +808,92 @@ func (p *producer) promiseRecord(pr promisedRec, err error) {
 	p.promiseBatch(batchPromise{recs: []promisedRec{pr}, err: err})
 }
 
+// promiseRecordBeforeBuf finishes a record that failed before it was ever
+// buffered (and before it counted toward bufferedRecords). Only this entry
+// applies the ring's maxLen backpressure: pre-buffer failures are the one
+// promise source not bounded by the max-buffered admission, so a spin loop
+// of failing produces - blocking Produce or TryProduce alike - could
+// otherwise grow the ring without bound (#1194). Parking here is the
+// deliberate trade: every accepted record costs memory until its promise
+// runs and the promise is the only completion channel, so a caller outpacing
+// the promise worker must be blocked, not absorbed. The one caller that can
+// never park is the promise worker itself (a promise calling TryProduce with
+// a record that fails pre-buffer); produce-from-promise is documented to
+// spawn a goroutine, whose park is safe: the worker keeps draining and the
+// goroutine proceeds when space frees.
+func (p *producer) promiseRecordBeforeBuf(pr promisedRec, err error) {
+	b := batchPromise{recs: []promisedRec{pr}, beforeBuf: true, err: err}
+	if first, _ := p.batchPromises.push(b); first {
+		go p.finishPromises(b)
+	}
+}
+
 func (p *producer) finishPromises(b batchPromise) {
+	growStack()
 	cl := p.cl
 	var more bool
+	var broadcast bool
 start:
-	p.promisesMu.Lock()
 	for i, pr := range b.recs {
-		pr.LeaderEpoch = 0
-		pr.Offset = b.baseOffset + int64(i)
-		pr.Partition = b.partition
-		pr.ProducerID = b.pid
-		pr.ProducerEpoch = b.epoch
-		pr.Attrs = b.attrs
-		cl.finishRecordPromise(pr, b.err)
-		b.recs[i] = promisedRec{}
+		pr.LeaderEpoch = -1
+		if b.err != nil {
+			// Failed records carry unknown-sentinels, not the
+			// batchPromise zero values: without this, a failed
+			// record's offset was its index within the failed
+			// batch and its producer id/epoch were 0 -
+			// plausible-looking garbage.
+			pr.Offset = -1
+			pr.ProducerID = -1
+			pr.ProducerEpoch = -1
+		} else {
+			if b.baseOffset == -1 {
+				// if the base offset is invalid/unknown (-1), all record offsets should
+				// be treated as unknown
+				pr.Offset = -1
+			} else {
+				pr.Offset = b.baseOffset + int64(i)
+			}
+			pr.ProducerID = b.pid
+			pr.ProducerEpoch = b.epoch
+			pr.Attrs = b.attrs
+		}
+		recBroadcast := cl.finishRecordPromise(pr, b.err, b.beforeBuf)
+		broadcast = broadcast || recBroadcast
 	}
-	p.promisesMu.Unlock()
+	clear(b.recs) // drop references so the pooled slice does not retain them
 	if cap(b.recs) > 4 {
 		cl.prsPool.put(b.recs)
 	}
 
-	b, more = p.batchPromises.dropPeek()
+	// We broadcast per batch, not per record (waking blocked producers on
+	// every record forces tiny one-record batches) - but
+	// also not once per ring drain: while pre-buffer failure promises keep
+	// arriving from other goroutines, this loop never observes an empty
+	// ring and never exits, and a deferred-to-exit broadcast would starve
+	// a Flush whose condition (bufferedRecords == 0) became true mid-drain
+	// and blocked Produce calls whose space opened.
+	if broadcast {
+		if p.onBatchPromiseBroadcast != nil {
+			// The current (just-processed) element is still in the ring
+			// here, since dropPeek runs below; l > 1 thus means more
+			// elements are queued behind it and the broadcast is firing
+			// mid-drain rather than at ring exit.
+			p.batchPromises.mu.Lock()
+			moreQueued := p.batchPromises.l > 1
+			p.batchPromises.mu.Unlock()
+			p.onBatchPromiseBroadcast(moreQueued)
+		}
+		p.c.Broadcast()
+		broadcast = false
+	}
+
+	b, more, _ = p.batchPromises.dropPeek()
 	if more {
 		goto start
 	}
 }
 
-func (cl *Client) finishRecordPromise(pr promisedRec, err error) {
+func (cl *Client) finishRecordPromise(pr promisedRec, err error, beforeBuffering bool) (broadcast bool) {
 	p := &cl.producer
 
 	if p.hooks != nil && len(p.hooks.unbuffered) > 0 {
@@ -518,47 +903,47 @@ func (cl *Client) finishRecordPromise(pr promisedRec, err error) {
 	}
 
 	// Capture user size before potential modification by the promise.
+	//
+	// We call the promise before finishing the flush notification,
+	// allowing users of Flush to know all buf recs are done by the
+	// time we notify flush below.
 	userSize := pr.userSize()
-	nowBufBytes := p.bufferedBytes.Add(-userSize)
-	nowBufRecs := p.bufferedRecords.Add(-1)
-	wasOverMaxRecs := nowBufRecs >= cl.cfg.maxBufferedRecords
-	wasOverMaxBytes := cl.cfg.maxBufferedBytes > 0 && nowBufBytes+userSize > cl.cfg.maxBufferedBytes
-
-	// We call the promise before finishing the record; this allows users
-	// of Flush to know that all buffered records are completely done
-	// before Flush returns.
 	pr.promise(pr.Record, err)
 
-	if wasOverMaxRecs || wasOverMaxBytes {
-		p.waitBuffer <- struct{}{}
-	} else if nowBufRecs == 0 && p.flushing.Load() > 0 {
-		p.mu.Lock()
-		p.mu.Unlock() //nolint:gocritic,staticcheck // We use the lock as a barrier, unlocking immediately is safe.
-		p.c.Broadcast()
+	// If this record was never buffered, it's size was never accounted
+	// for on any p field: return early.
+	if beforeBuffering {
+		return broadcast
 	}
+
+	// Keep the lock as tight as possible: the broadcast can come after.
+	p.mu.Lock()
+	p.bufferedBytes -= userSize
+	p.bufferedRecords--
+	broadcast = p.blocked.Load() > 0 || p.bufferedRecords == 0 && p.flushing.Load() > 0
+	p.mu.Unlock()
+
+	return broadcast
 }
 
-// partitionRecord loads the partitions for a topic and produce to them. If
-// the topic does not currently exist, the record is buffered in unknownTopics
-// for a metadata update to deal with.
-func (cl *Client) partitionRecord(pr promisedRec) {
+// loadPartsAndPartition loads the partitions for a topic and produce to them.
+// If the topic does not currently exist, the record is buffered in
+// unknownTopics for a metadata update to deal with.
+func (cl *Client) loadPartsAndPartition(pr promisedRec) {
 	parts, partsData := cl.partitionsForTopicProduce(pr)
 	if parts == nil { // saved in unknownTopics
 		return
 	}
-	cl.doPartitionRecord(parts, partsData, pr)
+	cl.doPartition(parts, partsData, pr)
 }
 
-// doPartitionRecord is separate so that metadata updates that load unknown
-// partitions can call this directly.
-func (cl *Client) doPartitionRecord(parts *topicPartitions, partsData *topicPartitionsData, pr promisedRec) {
+func (cl *Client) doPartition(parts *topicPartitions, partsData *topicPartitionsData, pr promisedRec) {
 	if partsData.loadErr != nil && !kerr.IsRetriable(partsData.loadErr) {
 		cl.producer.promiseRecord(pr, partsData.loadErr)
 		return
 	}
 
 	parts.partsMu.Lock()
-	defer parts.partsMu.Unlock()
 	if parts.partitioner == nil {
 		parts.partitioner = cl.cfg.partitioner.ForTopic(pr.Topic)
 	}
@@ -566,8 +951,38 @@ func (cl *Client) doPartitionRecord(parts *topicPartitions, partsData *topicPart
 	mapping := partsData.writablePartitions
 	if parts.partitioner.RequiresConsistency(pr.Record) {
 		mapping = partsData.partitions
+	} else if len(mapping) == 0 && len(partsData.partitions) > 0 {
+		// Every partition has a retriable load error, e.g. a rolling
+		// restart of an RF=1 broker briefly left all partitions
+		// leaderless. Rather than failing the record up front with
+		// the synthetic error below, fall back to the full set: the
+		// record buffers and rides the normal metadata-refresh retry
+		// path, the same as records on consistency-requiring
+		// partitioners via the branch above. If the outage outlasts
+		// the delivery timeout or retry limits, the record fails
+		// with the partition's actual load error. The Java client
+		// falls back identically when no partition is available.
+		mapping = partsData.partitions
+	} else if cl.cfg.rackAwarePartitioning && cl.cfg.rack != "" {
+		// KIP-1123: prefer partitions whose leader is in our rack. We
+		// filter once per metadata update, which always stores a new
+		// partsData. If no leader is in our rack we use every writable
+		// partition, as the Java client does.
+		if parts.rackData != partsData {
+			racks := cl.brokerRacks()
+			parts.rackData, parts.rackParts = partsData, nil
+			for _, p := range mapping {
+				if racks[p.leader] == cl.cfg.rack {
+					parts.rackParts = append(parts.rackParts, p)
+				}
+			}
+		}
+		if len(parts.rackParts) > 0 {
+			mapping = parts.rackParts
+		}
 	}
 	if len(mapping) == 0 {
+		parts.partsMu.Unlock()
 		cl.producer.promiseRecord(pr, errors.New("unable to partition record due to no usable partitions"))
 		return
 	}
@@ -584,15 +999,25 @@ func (cl *Client) doPartitionRecord(parts *topicPartitions, partsData *topicPart
 		pick = parts.partitioner.Partition(pr.Record, len(mapping))
 	}
 	if pick < 0 || pick >= len(mapping) {
+		parts.partsMu.Unlock()
 		cl.producer.promiseRecord(pr, fmt.Errorf("invalid record partitioning choice of %d from %d available", pick, len(mapping)))
 		return
 	}
 
 	partition := mapping[pick]
 
+	// partsMu guards the partitioner's state. Only a partitioner with
+	// OnNewBatch is called again after bufferRecord, so for any other
+	// partitioner we unlock before buffering: holding partsMu while
+	// buffering would serialize every goroutine producing to this topic.
 	onNewBatch, _ := parts.partitioner.(TopicPartitionerOnNewBatch)
-	abortOnNewBatch := onNewBatch != nil
-	processed := partition.records.bufferRecord(pr, abortOnNewBatch) // KIP-480
+	if onNewBatch == nil {
+		parts.partsMu.Unlock()
+		partition.records.bufferRecord(pr, false)
+		return
+	}
+	defer parts.partsMu.Unlock()
+	processed := partition.records.bufferRecord(pr, true) // KIP-480
 	if !processed {
 		onNewBatch.OnNewBatch()
 
@@ -614,7 +1039,8 @@ func (cl *Client) doPartitionRecord(parts *topicPartitions, partsData *topicPart
 
 // ProducerID returns, loading if necessary, the current producer ID and epoch.
 // This returns an error if the producer ID could not be loaded, if the
-// producer ID has fatally errored, or if the context is canceled.
+// producer ID has fatally errored, if the context is canceled, or while
+// EndTransaction does not know whether its last commit or abort happened.
 func (cl *Client) ProducerID(ctx context.Context) (int64, int16, error) {
 	var (
 		id    int64
@@ -626,7 +1052,7 @@ func (cl *Client) ProducerID(ctx context.Context) (int64, int16, error) {
 
 	go func() {
 		defer close(done)
-		id, epoch, err = cl.producerID()
+		id, epoch, err = cl.producerID(ctx2fn(ctx))
 	}()
 
 	select {
@@ -643,15 +1069,30 @@ type producerID struct {
 	err   error
 }
 
-var errReloadProducerID = errors.New("producer id needs reloading")
+// The producer ID and epoch of an EndTxn, and whether the EndTxn commits.
+// EndTransaction recovers the producer ID after the EndTxn ends the
+// transaction if recoverID is set: the EndTxn is an abort at a producer ID that
+// needs recovery.
+type sentEndTxn struct {
+	id        int64
+	epoch     int16
+	commit    bool
+	recoverID bool
+}
 
-// initProducerID initializes the client's producer ID for idempotent
+// producerID returns, loading if necessary, the client's producer ID for idempotent
 // producing only (no transactions, which are more special). After the first
 // load, this clears all buffered unknown topics.
-func (cl *Client) producerID() (int64, int16, error) {
+func (cl *Client) producerID(ctxFn func() context.Context) (int64, int16, error) {
 	p := &cl.producer
 
 	id := p.id.Load().(*producerID)
+	// As in Java, nothing reloads the producer ID while we do not know
+	// whether an EndTxn happened: the reload's InitProducerID would abort a
+	// transaction whose commit the caller can still resend.
+	if p.endUnconfirmed.Load() != nil {
+		return id.id, id.epoch, errEndTxnUnconfirmed
+	}
 	if errors.Is(id.err, errReloadProducerID) {
 		p.idMu.Lock()
 		defer p.idMu.Unlock()
@@ -669,6 +1110,9 @@ func (cl *Client) producerID() (int64, int16, error) {
 				// For the idempotent producer, as specified in KIP-360,
 				// if we had an ID, we can bump the epoch locally.
 				// If we are at the max epoch, we will ask for a new ID.
+				cl.cfg.logger.Log(LogLevelInfo, "locally bumping idempotent producer epoch to recover from a prior produce error",
+					"id", id.id, "old_epoch", id.epoch, "new_epoch", id.epoch+1,
+				)
 				cl.resetAllProducerSequences()
 				id = &producerID{
 					id:    id.id,
@@ -677,7 +1121,7 @@ func (cl *Client) producerID() (int64, int16, error) {
 				}
 				p.id.Store(id)
 			} else {
-				newID, keep := cl.doInitProducerID(id.id, id.epoch)
+				newID, keep := cl.doInitProducerID(ctxFn, id.id, id.epoch)
 				if keep {
 					id = newID
 					// Whenever we have a new producer ID, we need
@@ -695,7 +1139,7 @@ func (cl *Client) producerID() (int64, int16, error) {
 					id = &producerID{
 						id:    id.id,
 						epoch: id.epoch,
-						err:   errProducerIDLoadFail,
+						err:   &errProducerIDLoadFail{newID.err},
 					}
 				}
 			}
@@ -715,6 +1159,8 @@ func (cl *Client) producerID() (int64, int16, error) {
 // 2.5+, it is safe to call this if the producer ID can be reset (KIP-360),
 // in EndTransaction.
 func (cl *Client) resetAllProducerSequences() {
+	cl.producer.unknownTopicsMu.Lock()
+	defer cl.producer.unknownTopicsMu.Unlock()
 	for _, tp := range cl.producer.topics.load() {
 		for _, p := range tp.load().partitions {
 			p.records.mu.Lock()
@@ -765,6 +1211,9 @@ func (cl *Client) failProducerID(id int64, epoch int16, err error) {
 			return
 		}
 		if p.id.CompareAndSwap(current, new) {
+			cl.cfg.logger.Log(LogLevelInfo, "producer ID failed",
+				"id", id, "epoch", epoch, "err", err,
+			)
 			return
 		}
 	}
@@ -772,7 +1221,7 @@ func (cl *Client) failProducerID(id int64, epoch int16, err error) {
 
 // doInitProducerID inits the idempotent ID and potentially the transactional
 // producer epoch, returning whether to keep the result.
-func (cl *Client) doInitProducerID(lastID int64, lastEpoch int16) (*producerID, bool) {
+func (cl *Client) doInitProducerID(ctxFn func() context.Context, lastID int64, lastEpoch int16) (*producerID, bool) {
 	cl.cfg.logger.Log(LogLevelInfo, "initializing producer id")
 	req := kmsg.NewPtrInitProducerIDRequest()
 	req.TransactionalID = cl.cfg.txnID
@@ -782,19 +1231,38 @@ func (cl *Client) doInitProducerID(lastID int64, lastEpoch int16) (*producerID, 
 		req.TransactionTimeoutMillis = int32(cl.cfg.txnTimeout.Milliseconds())
 	}
 
-	resp, err := req.RequestWith(cl.ctx, cl)
+	ctx := ctxFn()
+	var resp *kmsg.InitProducerIDResponse
+	err := cl.doWithConcurrentTransactions(ctx, "InitProducerID", func() error {
+		var err error
+		resp, err = req.RequestWith(ctx, cl)
+		if err != nil {
+			return err
+		}
+		// We return ConcurrentTransactions so that our wrapping
+		// doWithConcurrentTransactions retries in place: the
+		// coordinator replies with it while still completing (or
+		// fence-aborting) a previous transaction for this
+		// transactional ID. Taking over a crashed incarnation's
+		// ongoing transaction always receives it at least once: the
+		// broker internally aborts the old
+		// transaction and tells us to retry. Surfacing the error
+		// instead would bubble a routine, transient condition up as a
+		// BeginTransaction failure. All other response error codes
+		// are classified below.
+		if err := kerr.ErrorForCode(resp.ErrorCode); errors.Is(err, kerr.ConcurrentTransactions) {
+			return err
+		}
+		return nil
+	})
 	if err != nil {
 		if errors.Is(err, errUnknownRequestKey) || errors.Is(err, errBrokerTooOld) {
-			cl.cfg.logger.Log(LogLevelInfo, "unable to initialize a producer id because the broker is too old or the client is pinned to an old version, continuing without a producer id")
+			cl.cfg.logger.Log(LogLevelInfo, "unable to initialize a producer id because the broker is too old or the client is pinned to an old version, continuing without a producer id", "err", err)
 			return &producerID{-1, -1, nil}, true
 		}
-		if errors.Is(err, errChosenBrokerDead) {
-			select {
-			case <-cl.ctx.Done():
-				cl.cfg.logger.Log(LogLevelInfo, "producer id initialization failure due to dying client", "err", err)
-				return &producerID{lastID, lastEpoch, ErrClientClosed}, true
-			default:
-			}
+		if cl.ctx.Err() != nil {
+			cl.cfg.logger.Log(LogLevelInfo, "producer id initialization failure due to dying client", "err", err)
+			return &producerID{lastID, lastEpoch, ErrClientClosed}, true
 		}
 		cl.cfg.logger.Log(LogLevelInfo, "producer id initialization failure, discarding initialization attempt", "err", err)
 		return &producerID{lastID, lastEpoch, err}, false
@@ -806,6 +1274,14 @@ func (cl *Client) doInitProducerID(lastID int64, lastEpoch int16) (*producerID, 
 		if kerr.IsRetriable(err) || errors.Is(err, kerr.ConcurrentTransactions) {
 			cl.cfg.logger.Log(LogLevelInfo, "producer id initialization resulted in retryable error, discarding initialization attempt", "err", err)
 			return &producerID{lastID, lastEpoch, err}, false
+		}
+		// Kafka answers a fenced InitProducerID with PRODUCER_FENCED from
+		// v4, and with INVALID_PRODUCER_EPOCH only below v4. At v4+, we
+		// turn INVALID_PRODUCER_EPOCH into the fatal PRODUCER_FENCED, so
+		// that maybeRecoverProducerID does not retry the InitProducerID
+		// on every produce (KIP-588).
+		if req.Version >= 4 && errors.Is(err, kerr.InvalidProducerEpoch) {
+			err = kerr.ProducerFenced
 		}
 		cl.cfg.logger.Log(LogLevelInfo, "producer id initialization errored", "err", err)
 		return &producerID{lastID, lastEpoch, err}, true
@@ -830,47 +1306,68 @@ func (cl *Client) partitionsForTopicProduce(pr promisedRec) (*topicPartitions, *
 	p := &cl.producer
 	topic := pr.Topic
 
-	topics := p.topics.load()
-	parts, exists := topics[topic]
-	if exists {
+	for {
+		topics := p.topics.load()
+		parts, exists := topics[topic]
+		if exists {
+			if v := parts.load(); len(v.partitions) > 0 {
+				return parts, v
+			}
+		}
+
+		if !exists { // topic did not exist: check again under mu and potentially create it
+			p.topicsMu.Lock()
+			if _, exists = p.topics.load()[topic]; !exists {
+				// Before we store the new topic, we lock unknown
+				// topics to prevent a concurrent metadata update
+				// seeing our new topic before we are waiting from the
+				// addUnknownTopicRecord fn. Otherwise, we would wait
+				// and never be re-notified.
+				p.unknownTopicsMu.Lock()
+				p.topics.storeTopics([]string{topic})
+				cl.addUnknownTopicRecord(pr)
+				cl.triggerUpdateMetadataNow("forced load because we are producing to a topic for the first time")
+				p.unknownTopicsMu.Unlock()
+				p.topicsMu.Unlock()
+				return nil, nil
+			}
+			p.topicsMu.Unlock()
+		}
+
+		// Here, the topic existed, but maybe has not loaded partitions
+		// yet. We have to lock unknown topics first to ensure ordering
+		// just in case a load has not happened.
+		p.unknownTopicsMu.Lock()
+
+		// Re-resolve the topic now that we hold the mu. Both sides of
+		// the entry's lifecycle change only under unknownTopicsMu:
+		// storePartitionsUpdate stores loaded partitions before
+		// releasing it, and purgeTopics stores the topic's removal
+		// from p.topics before releasing it. Without the re-check we
+		// could add a waiter for a topic a concurrent purge already
+		// swept: the purge then removes the topic from p.topics, no
+		// metadata update ever requests it (the request set is built
+		// from p.topics), and the waiter - and its records - silently
+		// hang forever. Re-resolving from the current map (not the
+		// `parts` pointer loaded above) also covers a purge+recreate
+		// swapping the topicPartitions object in between.
+		parts, exists = p.topics.load()[topic]
+		if !exists {
+			// Purged between our load and the lock; retry from the
+			// top, which re-creates the topic properly.
+			p.unknownTopicsMu.Unlock()
+			continue
+		}
 		if v := parts.load(); len(v.partitions) > 0 {
+			p.unknownTopicsMu.Unlock()
 			return parts, v
 		}
+		cl.addUnknownTopicRecord(pr)
+		cl.triggerUpdateMetadata(false, "reload trigger due to produce topic still not known")
+		p.unknownTopicsMu.Unlock()
+
+		return nil, nil // our record is buffered waiting for metadata update; nothing to return
 	}
-
-	if !exists { // topic did not exist: check again under mu and potentially create it
-		p.topicsMu.Lock()
-		defer p.topicsMu.Unlock()
-
-		if parts, exists = p.topics.load()[topic]; !exists { // update parts for below
-			// Before we store the new topic, we lock unknown
-			// topics to prevent a concurrent metadata update
-			// seeing our new topic before we are waiting from the
-			// addUnknownTopicRecord fn. Otherwise, we would wait
-			// and never be re-notified.
-			p.unknownTopicsMu.Lock()
-			defer p.unknownTopicsMu.Unlock()
-
-			p.topics.storeTopics([]string{topic})
-			cl.addUnknownTopicRecord(pr)
-			cl.triggerUpdateMetadataNow("forced load because we are producing to a topic for the first time")
-			return nil, nil
-		}
-	}
-
-	// Here, the topic existed, but maybe has not loaded partitions yet. We
-	// have to lock unknown topics first to ensure ordering just in case a
-	// load has not happened.
-	p.unknownTopicsMu.Lock()
-	defer p.unknownTopicsMu.Unlock()
-
-	if v := parts.load(); len(v.partitions) > 0 {
-		return parts, v
-	}
-	cl.addUnknownTopicRecord(pr)
-	cl.triggerUpdateMetadata(false, "reload trigger due to produce topic still not known")
-
-	return nil, nil // our record is buffered waiting for metadata update; nothing to return
 }
 
 // addUnknownTopicRecord adds a record to a topic whose partitions are
@@ -887,13 +1384,18 @@ func (cl *Client) addUnknownTopicRecord(pr promisedRec) {
 	}
 	unknown.buffered = append(unknown.buffered, pr)
 	if len(unknown.buffered) == 1 {
-		go cl.waitUnknownTopic(pr.ctx, pr.Topic, unknown)
+		go cl.waitUnknownTopic(pr.ctx, pr.Context, pr.Topic, unknown)
 	}
 }
 
-// waitUnknownTopic waits for a notification
+// waitUnknownTopic waits for the topic to be resolved by a metadata update
+// (the wait channel is closed, or receives retryable load errors that count
+// toward the retry limits), or for the record/produce contexts, the client,
+// the record timeout, or an abort (the fatal channel) to end the wait and
+// fail all buffered records.
 func (cl *Client) waitUnknownTopic(
-	rctx context.Context,
+	pctx context.Context, // context passed to Produce
+	rctx context.Context, // context on the record itself
 	topic string,
 	unknown *unknownTopicProduces,
 ) {
@@ -903,6 +1405,7 @@ func (cl *Client) waitUnknownTopic(
 		tries        int
 		unknownTries int64
 		err          error
+		lastRetryErr error
 		after        <-chan time.Time
 	)
 
@@ -921,21 +1424,32 @@ func (cl *Client) waitUnknownTopic(
 
 	for err == nil {
 		select {
+		case <-pctx.Done():
+			err = pctx.Err()
 		case <-rctx.Done():
 			err = rctx.Err()
 		case <-cl.ctx.Done():
 			err = ErrClientClosed
 		case <-after:
-			err = ErrRecordTimeout
+			if lastRetryErr != nil {
+				err = fmt.Errorf("%w, last err: %w", ErrRecordTimeout, lastRetryErr)
+			} else {
+				err = ErrRecordTimeout
+			}
 		case err = <-unknown.fatal:
 		case retryableErr, ok := <-unknown.wait:
 			if !ok {
-				cl.cfg.logger.Log(LogLevelInfo, "done waiting for metadata for new topic", "topic", topic)
+				// The channel is closed when the topic's partitions
+				// load, but also when the topic is purged or all
+				// buffered records are failed; whoever closed it
+				// already handled the buffered records.
+				cl.cfg.logger.Log(LogLevelInfo, "done waiting on metadata for new topic", "topic", topic)
 				return // metadata was successful!
 			}
 			cl.cfg.logger.Log(LogLevelInfo, "new topic metadata wait failed, retrying wait", "topic", topic, "err", retryableErr)
+			lastRetryErr = retryableErr
 			tries++
-			if int64(tries) >= cl.cfg.recordRetries {
+			if int64(tries) > cl.cfg.recordRetries {
 				err = fmt.Errorf("no partitions available after attempting to refresh metadata %d times, last err: %w", tries, retryableErr)
 			}
 			if cl.cfg.maxUnknownFailures >= 0 && errors.Is(retryableErr, kerr.UnknownTopicOrPartition) {
@@ -975,11 +1489,13 @@ func (cl *Client) unlingerDueToMaxRecsBuffered() {
 	if cl.cfg.linger <= 0 {
 		return
 	}
+	cl.producer.unknownTopicsMu.Lock()
 	for _, parts := range cl.producer.topics.load() {
 		for _, part := range parts.load().partitions {
 			part.records.unlingerAndManuallyDrain()
 		}
 	}
+	cl.producer.unknownTopicsMu.Unlock()
 	cl.cfg.logger.Log(LogLevelDebug, "unlingered all partitions due to hitting max buffered")
 }
 
@@ -989,7 +1505,7 @@ func (cl *Client) unlingerDueToMaxRecsBuffered() {
 // If the context finishes (Done), this returns the context's error.
 //
 // This function is safe to call multiple times concurrently, and safe to call
-// concurrent with Flush.
+// concurrent with AbortBufferedRecords.
 func (cl *Client) Flush(ctx context.Context) error {
 	p := &cl.producer
 
@@ -1006,11 +1522,13 @@ func (cl *Client) Flush(ctx context.Context) error {
 	// must wake anything that could be lingering up, after which all sinks
 	// will loop draining.
 	if cl.cfg.linger > 0 || cl.cfg.manualFlushing {
+		p.unknownTopicsMu.Lock()
 		for _, parts := range p.topics.load() {
 			for _, part := range parts.load().partitions {
 				part.records.unlingerAndManuallyDrain()
 			}
 		}
+		p.unknownTopicsMu.Unlock()
 	}
 
 	quit := false
@@ -1020,7 +1538,7 @@ func (cl *Client) Flush(ctx context.Context) error {
 		defer p.mu.Unlock()
 		defer close(done)
 
-		for !quit && p.bufferedRecords.Load() > 0 {
+		for !quit && p.bufferedRecords+int64(p.blocked.Load())+int64(p.addingToTxn.Load()) > 0 {
 			p.c.Wait()
 		}
 	}()
@@ -1034,60 +1552,6 @@ func (cl *Client) Flush(ctx context.Context) error {
 		p.mu.Unlock()
 		p.c.Broadcast()
 		return ctx.Err()
-	}
-}
-
-func (p *producer) pause(ctx context.Context) error {
-	p.inflight.Add(1 << 48)
-
-	quit := false
-	done := make(chan struct{})
-	go func() {
-		p.mu.Lock()
-		defer p.mu.Unlock()
-		defer close(done)
-		for !quit && p.inflight.Load()&((1<<48)-1) != 0 {
-			p.c.Wait()
-		}
-	}()
-
-	select {
-	case <-done:
-		return nil
-	case <-ctx.Done():
-		p.mu.Lock()
-		quit = true
-		p.mu.Unlock()
-		p.c.Broadcast()
-		p.resume() // dec our inflight
-		return ctx.Err()
-	}
-}
-
-func (p *producer) resume() {
-	if p.inflight.Add(-1<<48) == 0 {
-		p.cl.allSinksAndSources(func(sns sinkAndSource) {
-			sns.sink.maybeDrain()
-		})
-	}
-}
-
-func (p *producer) maybeAddInflight() bool {
-	if p.inflight.Load()>>48 > 0 {
-		return false
-	}
-	if p.inflight.Add(1)>>48 > 0 {
-		p.decInflight()
-		return false
-	}
-	return true
-}
-
-func (p *producer) decInflight() {
-	if p.inflight.Add(-1)>>48 > 0 {
-		p.mu.Lock()
-		p.mu.Unlock() //nolint:gocritic,staticcheck // We use the lock as a barrier, unlocking immediately is safe.
-		p.c.Broadcast()
 	}
 }
 
@@ -1105,13 +1569,13 @@ func (p *producer) decInflight() {
 func (cl *Client) bumpRepeatedLoadErr(err error) {
 	p := &cl.producer
 
+	p.unknownTopicsMu.Lock()
+	defer p.unknownTopicsMu.Unlock()
 	for _, partitions := range p.topics.load() {
 		for _, partition := range partitions.load().partitions {
 			partition.records.bumpRepeatedLoadErr(err)
 		}
 	}
-	p.unknownTopicsMu.Lock()
-	defer p.unknownTopicsMu.Unlock()
 	for _, unknown := range p.unknownTopics {
 		select {
 		case unknown.wait <- err:
@@ -1131,6 +1595,11 @@ func (cl *Client) bumpRepeatedLoadErr(err error) {
 func (cl *Client) failBufferedRecords(err error) {
 	p := &cl.producer
 
+	p.topicsMu.Lock()
+	defer p.topicsMu.Unlock()
+	p.unknownTopicsMu.Lock()
+	defer p.unknownTopicsMu.Unlock()
+
 	for _, partitions := range p.topics.load() {
 		for _, partition := range partitions.load().partitions {
 			recBuf := partition.records
@@ -1139,11 +1608,6 @@ func (cl *Client) failBufferedRecords(err error) {
 			recBuf.mu.Unlock()
 		}
 	}
-
-	p.topicsMu.Lock()
-	defer p.topicsMu.Unlock()
-	p.unknownTopicsMu.Lock()
-	defer p.unknownTopicsMu.Unlock()
 
 	toStore := p.topics.clone()
 	defer p.topics.storeData(toStore)
