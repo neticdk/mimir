@@ -8,7 +8,7 @@ const (
 	stateContinueWorking
 )
 
-type workLoop struct{ state atomicU32 }
+type workLoop struct{ state atomic.Uint32 }
 
 // maybeBegin returns whether a work loop should begin.
 func (l *workLoop) maybeBegin() bool {
@@ -61,6 +61,10 @@ func (l *workLoop) maybeFinish(again bool) bool {
 	return again
 }
 
+// hardFinish forces the loop back to unstarted, discarding any pending
+// continue-work bump that a concurrent maybeBegin may have set. Unlike
+// maybeFinish, it does not observe or preserve that bump, so work a racing
+// pusher enqueued can be stranded with no worker running.
 func (l *workLoop) hardFinish() {
 	l.state.Store(stateUnstarted)
 }
