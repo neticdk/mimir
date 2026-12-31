@@ -9,6 +9,8 @@ import (
 	"github.com/twmb/franz-go/pkg/kmsg"
 )
 
+var includeAuthOps = "include_auth_ops"
+
 // ListTopics issues a metadata request and returns TopicDetails. Specific
 // topics to describe can be passed as additional arguments. If no topics are
 // specified, all topics are requested. Internal topics are not returned unless
@@ -24,7 +26,11 @@ func (cl *Client) ListTopics(
 	if err != nil {
 		return nil, err
 	}
-	t.FilterInternal()
+	// Only filter internal topics when listing all topics (no specific topics requested).
+	// If specific topics are named, include them even if they are internal.
+	if len(topics) == 0 {
+		t.FilterInternal()
+	}
 	return t, nil
 }
 
@@ -46,12 +52,13 @@ type CreateTopicResponse struct {
 	Topic             string            // Topic is the topic that was created.
 	ID                TopicID           // ID is the topic ID for this topic, if talking to Kafka v2.8+.
 	Err               error             // Err is any error preventing this topic from being created.
+	ErrMessage        string            // ErrMessage a potential extra message describing any error.
 	NumPartitions     int32             // NumPartitions is the number of partitions in the response, if talking to Kafka v2.4+.
 	ReplicationFactor int16             // ReplicationFactor is how many replicas every partition has for this topic, if talking to Kafka 2.4+.
 	Configs           map[string]Config // Configs contains the topic configuration (minus config synonyms), if talking to Kafka 2.4+.
 }
 
-// CreateTopicRepsonses contains per-topic responses for created topics.
+// CreateTopicResponses contains per-topic responses for created topics.
 type CreateTopicResponses map[string]CreateTopicResponse
 
 // Sorted returns all create topic responses sorted first by topic ID, then by
@@ -209,6 +216,7 @@ func (cl *Client) createTopics(ctx context.Context, dry bool, p int32, rf int16,
 			Topic:             t.Topic,
 			ID:                t.TopicID,
 			Err:               kerr.ErrorForCode(t.ErrorCode),
+			ErrMessage:        unptrStr(t.ErrorMessage),
 			NumPartitions:     t.NumPartitions,
 			ReplicationFactor: t.ReplicationFactor,
 			Configs:           make(map[string]Config),
@@ -380,9 +388,9 @@ func (ds DeleteRecordsResponses) Each(fn func(DeleteRecordsResponse)) {
 
 // Sorted returns all delete records responses sorted first by topic, then by
 // partition.
-func (rs DeleteRecordsResponses) Sorted() []DeleteRecordsResponse {
+func (ds DeleteRecordsResponses) Sorted() []DeleteRecordsResponse {
 	var s []DeleteRecordsResponse
-	for _, ps := range rs {
+	for _, ps := range ds {
 		for _, d := range ps {
 			s = append(s, d)
 		}
@@ -409,9 +417,9 @@ func (rs DeleteRecordsResponses) Sorted() []DeleteRecordsResponse {
 //
 // If the topic or partition does not exist, this returns
 // kerr.UnknownTopicOrPartition.
-func (rs DeleteRecordsResponses) On(topic string, partition int32, fn func(*DeleteRecordsResponse) error) (DeleteRecordsResponse, error) {
-	if len(rs) > 0 {
-		t, ok := rs[topic]
+func (ds DeleteRecordsResponses) On(topic string, partition int32, fn func(*DeleteRecordsResponse) error) (DeleteRecordsResponse, error) {
+	if len(ds) > 0 {
+		t, ok := ds[topic]
 		if ok {
 			p, ok := t[partition]
 			if ok {
@@ -427,8 +435,8 @@ func (rs DeleteRecordsResponses) On(topic string, partition int32, fn func(*Dele
 
 // Error iterates over all responses and returns the first error
 // encountered, if any.
-func (rs DeleteRecordsResponses) Error() error {
-	for _, ps := range rs {
+func (ds DeleteRecordsResponses) Error() error {
+	for _, ps := range ds {
 		for _, r := range ps {
 			if r.Err != nil {
 				return r.Err
@@ -640,4 +648,11 @@ func (cl *Client) createPartitions(ctx context.Context, dry bool, add, set int, 
 		}
 	}
 	return rs, nil
+}
+
+// WithAuthorizedOps attaches an internal key/value to the context through WithValue.
+// Using this context will cause all Metadata requests (assuming Kafka version 2.3.0
+// or higher) to fetch the list of authorized operations. See KIP-430 for details.
+func WithAuthorizedOps(ctx context.Context) context.Context {
+	return context.WithValue(ctx, &includeAuthOps, struct{}{})
 }

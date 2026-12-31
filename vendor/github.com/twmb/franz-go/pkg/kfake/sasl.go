@@ -11,11 +11,10 @@ import (
 	"regexp"
 	"strings"
 
-	"github.com/twmb/franz-go/pkg/kmsg"
-	"golang.org/x/crypto/pbkdf2"
-)
+	"crypto/pbkdf2"
 
-// TODO server-error-value in serverFinal
+	"github.com/twmb/franz-go/pkg/kmsg"
+)
 
 const (
 	saslPlain       = "PLAIN"
@@ -45,9 +44,10 @@ const (
 	saslStageAuthScram0_512
 	saslStageAuthScram1
 	saslStageComplete
+	saslStageFailed // we close the connection on its next request
 )
 
-func (c *Cluster) handleSASL(creq *clientReq) (allow bool) {
+func (*Cluster) handleSASL(creq *clientReq) (allow bool) {
 	switch creq.cc.saslStage {
 	case saslStageBegin:
 		switch creq.kreq.(type) {
@@ -70,6 +70,8 @@ func (c *Cluster) handleSASL(creq *clientReq) (allow bool) {
 		}
 	case saslStageComplete:
 		return true
+	case saslStageFailed:
+		return false
 	default:
 		panic("unreachable")
 	}
@@ -79,15 +81,16 @@ func (c *Cluster) handleSASL(creq *clientReq) (allow bool) {
 // PLAIN //
 ///////////
 
-func saslSplitPlain(auth []byte) (user, pass string, err error) {
+// saslSplitPlain returns the user and password, or Kafka's failure message.
+func saslSplitPlain(auth []byte) (user, pass, failure string) {
 	parts := strings.SplitN(string(auth), "\x00", 3)
 	if len(parts) != 3 {
-		return "", "", errors.New("invalid plain auth")
+		return "", "", "Invalid SASL/PLAIN response: expected 3 tokens"
 	}
 	if len(parts[0]) != 0 && parts[0] != parts[1] {
-		return "", "", errors.New("authzid is not equal to username") // see below
+		return "", "", "Authentication failed: Client requested an authorization id that is different from username"
 	}
-	return parts[1], parts[2], nil
+	return parts[1], parts[2], ""
 }
 
 ///////////
@@ -96,12 +99,12 @@ func saslSplitPlain(auth []byte) (user, pass string, err error) {
 
 func newScramAuth(mechanism, pass string) scramAuth {
 	var saltedPass []byte
-	salt := randBytes(10)
+	salt := randBytes(16)
 	switch mechanism {
 	case saslScram256:
-		saltedPass = pbkdf2.Key([]byte(pass), salt, scramIterations, sha256.Size, sha256.New)
+		saltedPass, _ = pbkdf2.Key(sha256.New, pass, salt, scramIterations, sha256.Size) // cannot fail: salt >= 16 B, keyLen = 32 B
 	case saslScram512:
-		saltedPass = pbkdf2.Key([]byte(pass), salt, scramIterations, sha512.Size, sha512.New)
+		saltedPass, _ = pbkdf2.Key(sha512.New, pass, salt, scramIterations, sha512.Size) // cannot fail: salt >= 16 B, keyLen = 64 B
 	default:
 		panic("unreachable")
 	}
@@ -125,6 +128,7 @@ type scramClient0 struct {
 	user  string
 	bare  []byte // client-first-message-bare
 	nonce []byte // nonce in client0
+	cbind string // base64 gs2-header, the c= we expect in client-final
 }
 
 var scramUnescaper = strings.NewReplacer("=3D", "=", "=2C", ",")
@@ -135,11 +139,12 @@ func scramParseClient0(client0 []byte) (scramClient0, error) {
 		return scramClient0{}, errors.New("invalid client0")
 	}
 	var (
-		zid   = string(m[1])
-		bare  = bytes.Clone(m[2])
-		user  = string(m[3])
-		nonce = bytes.Clone(m[4])
-		ext   = string(m[5])
+		gs2   = m[1]
+		zid   = string(m[2])
+		bare  = bytes.Clone(m[3])
+		user  = string(m[4])
+		nonce = bytes.Clone(m[5])
+		ext   = string(m[6])
 	)
 	if len(ext) != 0 {
 		return scramClient0{}, errors.New("invalid extensions")
@@ -151,6 +156,7 @@ func scramParseClient0(client0 []byte) (scramClient0, error) {
 		user:  scramUnescaper.Replace(user),
 		bare:  bare,
 		nonce: nonce,
+		cbind: base64.StdEncoding.EncodeToString(gs2),
 	}, nil
 }
 
@@ -159,12 +165,14 @@ func scramServerFirst(client0 scramClient0, auth scramAuth) (scramServer0, []byt
 	serverFirst := []byte(fmt.Sprintf("r=%s,s=%s,i=%d",
 		nonce,
 		base64.StdEncoding.EncodeToString(auth.salt),
-		scramIterations,
+		auth.iterations,
 	))
 	return scramServer0{
 		a:      auth,
 		c0bare: client0.bare,
+		cbind:  client0.cbind,
 		s0:     serverFirst,
+		nonce:  nonce,
 	}, serverFirst
 }
 
@@ -172,7 +180,9 @@ func scramServerFirst(client0 scramClient0, auth scramAuth) (scramServer0, []byt
 type scramServer0 struct {
 	a      scramAuth
 	c0bare []byte
+	cbind  string
 	s0     []byte
+	nonce  []byte // client nonce + server nonce, which client-final must echo
 }
 
 // validates client-final-message and replies with server-final-message
@@ -184,14 +194,18 @@ func (s *scramServer0) serverFinal(clientFinal []byte) ([]byte, error) {
 	var (
 		finalWithoutProof = m[1]
 		channel           = m[2]
-		clientProof64     = m[3]
+		nonce             = m[3]
+		clientProof64     = m[4]
 		h                 = sha256.New
 	)
 	if s.a.mechanism == saslScram512 {
 		h = sha512.New
 	}
-	if !bytes.Equal(channel, []byte("biws")) { // "biws" == base64("n,,")
+	if string(channel) != s.cbind { // "biws" == base64("n,,") without a zid
 		return nil, errors.New("invalid channel binding")
+	}
+	if !bytes.Equal(nonce, s.nonce) {
+		return nil, errors.New("invalid client nonce in the final client message")
 	}
 	clientProof, err := base64.StdEncoding.DecodeString(string(clientProof64))
 	if err != nil {
@@ -274,22 +288,23 @@ func init() {
 	)
 
 	// 0: entire match
-	// 1: authzid
-	// 2: client-first-message-bare
-	// 3: username
-	// 4: nonce
-	// 5: ext
-	client0 := fmt.Sprintf("^n,(?:a=(%s))?,((?:m=%s,)?n=(%s),r=(%s)(%s))$", saslName, value, saslName, printable, ext)
+	// 1: gs2-header
+	// 2: authzid
+	// 3: client-first-message-bare
+	// 4: username
+	// 5: nonce
+	// 6: ext
+	client0 := fmt.Sprintf("^(n,(?:a=(%s))?,)((?:m=%s,)?n=(%s),r=(%s)(%s))$", saslName, value, saslName, printable, ext)
 
-	// We reject extensions in client0. Kafka does not validate the nonce
-	// and some clients may generate it incorrectly (i.e. old franz-go), so
-	// we do not validate it.
+	// We reject extensions in client0. The nonce must be the one our
+	// server-first sent, as Kafka requires.
 	//
 	// 0: entire match
 	// 1: channel-final-message-without-proof
 	// 2: channel binding
-	// 3: proof
-	clientFinal := fmt.Sprintf("^(c=(%s),r=%s),p=(%s)$", b64, printable, b64)
+	// 3: nonce
+	// 4: proof
+	clientFinal := fmt.Sprintf("^(c=(%s),r=(%s)),p=(%s)$", b64, printable, b64)
 
 	reClient0 = regexp.MustCompile(client0)
 	reClientFinal = regexp.MustCompile(clientFinal)
