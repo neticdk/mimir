@@ -1,11 +1,13 @@
 package kgo
 
+import "maps"
+
 type directConsumer struct {
 	cfg    *cfg
 	tps    *topicsPartitions           // data for topics that the user assigned
 	using  mtmps                       // topics we are currently using
 	m      mtmps                       // mirrors cfg.topics and cfg.partitions, but can change with Purge or Add
-	ps     map[string]map[int32]Offset // mirrors cfg.partitions, changed in Purge or Add
+	ps     map[string]map[int32]Offset // mirrors cfg.partitions, changed in Purge or Add, for direct partition consuming
 	reSeen map[string]bool             // topics we evaluated against regex, and whether we want them or not
 }
 
@@ -31,9 +33,7 @@ func (c *consumer) initDirect() {
 			d.m.add(topic, partition)
 		}
 		p := make(map[int32]Offset, len(partitions))
-		for partition, offset := range partitions {
-			p[partition] = offset
-		}
+		maps.Copy(p, partitions)
 		d.ps[topic] = p
 	}
 	for topic := range d.cfg.topics {
@@ -43,19 +43,24 @@ func (c *consumer) initDirect() {
 	d.tps.storeTopics(topics) // prime topics to load if non-regex (this is of no benefit if regex)
 }
 
-// For SetOffsets, unlike the group consumer, we just blindly translate the
-// input EpochOffsets into Offsets, and those will be set directly.
-func (*directConsumer) getSetAssigns(setOffsets map[string]map[int32]EpochOffset) (assigns map[string]map[int32]Offset) {
+// applySetOffsets for a direct consumer translates EpochOffsets into Offsets.
+// Unlike the group consumer, there is no uncommitted map to check.
+func (*directConsumer) applySetOffsets(setOffsets map[string]map[int32]EpochOffset) (assigns map[string]map[int32]Offset) {
 	assigns = make(map[string]map[int32]Offset)
 	for topic, partitions := range setOffsets {
 		set := make(map[int32]Offset)
 		for partition, eo := range partitions {
+			if eo.Offset < 0 {
+				continue // not an offset
+			}
 			set[partition] = Offset{
 				at:    eo.Offset,
 				epoch: eo.Epoch,
 			}
 		}
-		assigns[topic] = set
+		if len(set) > 0 {
+			assigns[topic] = set
+		}
 	}
 	return assigns
 }
@@ -65,62 +70,41 @@ func (*directConsumer) getSetAssigns(setOffsets map[string]map[int32]EpochOffset
 func (d *directConsumer) findNewAssignments() map[string]map[int32]Offset {
 	topics := d.tps.load()
 
-	var rns reNews
-	if d.cfg.regex {
-		defer rns.log(d.cfg)
-	}
-
 	toUse := make(map[string]map[int32]Offset, 10)
 	for topic, topicPartitions := range topics {
 		var useTopic bool
 		if d.cfg.regex {
-			want, seen := d.reSeen[topic]
-			if !seen {
-				for rawRe, re := range d.cfg.topics {
-					if want = re.MatchString(topic); want {
-						rns.add(rawRe, topic)
-						break
-					}
-				}
-				if !want {
-					rns.skip(topic)
-				}
-				d.reSeen[topic] = want
-			}
-			useTopic = want
+			useTopic = d.reSeen[topic]
 		} else {
 			useTopic = d.m.onlyt(topic)
 		}
 
 		// If the above detected that we want to keep this topic, we
 		// set all partitions as usable.
-		//
-		// For internal partitions, we only allow consuming them if
-		// the topic is explicitly specified.
-		if useTopic {
-			partitions := topicPartitions.load()
-			if d.cfg.regex && partitions.isInternal || len(partitions.partitions) == 0 {
-				continue
-			}
-			toUseTopic := make(map[int32]Offset, len(partitions.partitions))
-			for partition := range partitions.partitions {
-				toUseTopic[int32(partition)] = d.cfg.resetOffset
-			}
-			toUse[topic] = toUseTopic
+		if !useTopic {
+			continue
 		}
+		partitions := topicPartitions.load()
+		if len(partitions.partitions) == 0 {
+			continue
+		}
+		toUseTopic := make(map[int32]Offset, len(partitions.partitions))
+		for partition := range partitions.partitions {
+			toUseTopic[int32(partition)] = d.cfg.startOffset
+		}
+		toUse[topic] = toUseTopic
+	}
 
-		// Lastly, if this topic has some specific partitions pinned,
-		// we set those. We only use partitions from topics that have
-		// not been purged.
-		for topic := range d.m {
-			for partition, offset := range d.ps[topic] {
-				toUseTopic, exists := toUse[topic]
-				if !exists {
-					toUseTopic = make(map[int32]Offset, 10)
-					toUse[topic] = toUseTopic
-				}
-				toUseTopic[partition] = offset
+	// If any topic has specific partitions pinned (from ConsumePartitions
+	// or AddConsumePartitions), add them.
+	for topic := range d.m {
+		for partition, offset := range d.ps[topic] {
+			toUseTopic, exists := toUse[topic]
+			if !exists {
+				toUseTopic = make(map[int32]Offset, 10)
+				toUse[topic] = toUseTopic
 			}
+			toUseTopic[partition] = offset
 		}
 	}
 
